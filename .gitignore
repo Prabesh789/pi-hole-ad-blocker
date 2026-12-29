@@ -10,6 +10,7 @@ backups/
 # Dashboard dependencies & build artifacts
 dashboard/node_modules/
 dashboard/dist/
+/dist/
 *.tsbuildinfo
 
 # Logs & OS files

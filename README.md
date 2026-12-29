@@ -25,7 +25,11 @@ pi-hole-ad-blocker/
 ├── docs/
 │   ├── ROUTER_SETUP.md       # Router DHCP/DNS rollout guide & troubleshooting
 │   └── UI_GUIDE.md           # Companion Dashboard & Pi-hole v6 UI guide
+├── packaging/
+│   └── build-deb.sh          # Build Ubuntu/Debian .deb package (pihole-command-center)
 ├── scripts/
+│   ├── setup-pi.sh           # One-command automated Raspberry Pi 4 Ubuntu installer
+│   ├── pihole-stack          # System-wide CLI helper (status, logs, backup, update, verify)
 │   ├── prepare-ubuntu.sh     # Ubuntu Pi 4 port-53, Docker & UFW prep script
 │   ├── verify-dns.sh         # Mac-side DNS & UI verification script
 │   ├── apply-blocklists.sh   # Subscribe curated blocklists via v6 API + update Gravity
@@ -40,31 +44,57 @@ pi-hole-ad-blocker/
 
 ## Quick Start
 
-### 1. Preview the Companion Dashboard Locally (On Your Mac)
+### Option A: One-Command Automated Setup on Raspberry Pi 4 (Fastest)
+SSH into your Raspberry Pi 4 (Ubuntu 22.04 / 24.04 LTS) and run:
 ```bash
-cd dashboard
-npm install
-npm run dev
+curl -fsSL https://raw.githubusercontent.com/Prabesh789/pi-hole-ad-blocker/main/scripts/setup-pi.sh | sudo bash
 ```
-Open `http://localhost:5173` to explore the **Command Center UI** (runs in interactive Demo Mode until connected to a live Pi-hole instance).
+Or enable **local recursive DNS (Unbound)** and set your own password in one shot:
+```bash
+curl -fsSL https://raw.githubusercontent.com/Prabesh789/pi-hole-ad-blocker/main/scripts/setup-pi.sh | sudo bash -s -- --unbound --password 'YourStrongPassword!'
+```
+This automatically installs dependencies, frees port `53` (`systemd-resolved`), installs Docker, generates `.env` (with `chmod 600`), builds & launches the containers, seeds curated blocklists, takes a baseline backup, installs the `pihole-stack` CLI, and prints your Dashboard URL and password.
 
-### 2. Deploy on Your Raspberry Pi 4 (Ubuntu)
+### Option B: Install as a Debian / Ubuntu Linux Package (`.deb`)
+Build the `.deb` package on your Mac or Linux machine:
+```bash
+./packaging/build-deb.sh 1.0.0
+# Output: dist/pihole-command-center_1.0.0_all.deb
+```
+Copy to your Raspberry Pi 4 and install with `apt`:
+```bash
+scp dist/pihole-command-center_1.0.0_all.deb <ubuntu-user>@<YOUR_PI_IP>:~/
+ssh <ubuntu-user>@<YOUR_PI_IP> 'sudo apt install -y ~/pihole-command-center_1.0.0_all.deb && sudo pihole-stack setup'
+```
+
+### Option C: Manual Git Clone on Raspberry Pi 4
 ```bash
 # On the Raspberry Pi 4
 git clone https://github.com/Prabesh789/pi-hole-ad-blocker.git
 cd pi-hole-ad-blocker
-
-# Free port 53 (systemd-resolved), ensure Docker is installed, open UFW ports
-chmod +x scripts/prepare-ubuntu.sh
-sudo ./scripts/prepare-ubuntu.sh
-
-# Configure secrets & timezone
-cp .env.example .env
-nano .env
-
-# Build and start Pi-hole + Companion Dashboard
-docker compose up -d --build
+sudo ./scripts/setup-pi.sh
 ```
+
+### Managing Your Pi-hole Stack
+Once installed, manage everything from anywhere on the Pi 4 with `pihole-stack`:
+```bash
+pihole-stack info        # Show Pi IP, Dashboard URL & Admin URL
+pihole-stack status      # Show container status & health
+pihole-stack logs        # Follow Pi-hole logs
+pihole-stack backup      # Archive ./etc-pihole + Teleporter zip
+pihole-stack update      # Backup, pull latest images & rebuild
+pihole-stack verify      # Verify DNS resolution, ad blocking & UIs
+```
+
+### Preview or Develop the Companion Dashboard Locally (On Your Mac)
+```bash
+cd dashboard
+npm install
+npm run dev
+# Or point your local dev UI directly at your live Raspberry Pi 4:
+# VITE_PIHOLE_TARGET=http://<YOUR_PI_IP>:8080 npm run dev
+```
+Open `http://localhost:5173` to explore the **Command Center UI** (runs in interactive Demo Mode until connected to a live Pi-hole instance).
 
 ### 3. Verify From Your Mac
 ```bash

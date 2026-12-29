@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# System-wide CLI wrapper for the Pi-hole Command Center Docker stack
+# Installed at /usr/local/bin/pihole-stack (or /usr/bin/pihole-stack via .deb)
+
+STACK_DIR="${PIHOLE_STACK_DIR:-/opt/pi-hole-ad-blocker}"
+if [[ ! -f "${STACK_DIR}/docker-compose.yml" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -f "${SCRIPT_DIR}/../docker-compose.yml" ]]; then
+    STACK_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+  fi
+fi
+
+if [[ ! -f "${STACK_DIR}/docker-compose.yml" ]]; then
+  echo "[ERROR] Could not locate docker-compose.yml in ${STACK_DIR}" >&2
+  exit 1
+fi
+
+detect_ip() {
+  hostname -I 2>/dev/null | awk '{print $1}' || echo "127.0.0.1"
+}
+
+compose_cmd() {
+  local extra=()
+  if [[ -f "${STACK_DIR}/.env" ]] && grep -q '172.28.0.10' "${STACK_DIR}/.env"; then
+    extra+=(--profile unbound)
+  fi
+  (cd "${STACK_DIR}" && docker compose "${extra[@]}" "$@")
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+  setup)
+    exec "${STACK_DIR}/scripts/setup-pi.sh" --dir "${STACK_DIR}" "$@"
+    ;;
+  status|ps)
+    compose_cmd ps "$@"
+    ;;
+  up|start)
+    compose_cmd up -d "$@"
+    ;;
+  down|stop)
+    compose_cmd down "$@"
+    ;;
+  restart)
+    compose_cmd restart "$@"
+    ;;
+  logs)
+    service="${1:-pihole}"
+    shift || true
+    compose_cmd logs -f --tail=100 "${service}" "$@"
+    ;;
+  update)
+    if [[ -f "${STACK_DIR}/.env" ]] && grep -q '172.28.0.10' "${STACK_DIR}/.env"; then
+      exec "${STACK_DIR}/scripts/update-stack.sh" --profile unbound "$@"
+    else
+      exec "${STACK_DIR}/scripts/update-stack.sh" "$@"
+    fi
+    ;;
+  backup)
+    exec "${STACK_DIR}/scripts/backup.sh" "$@"
+    ;;
+  restore)
+    if [[ $# -lt 1 ]]; then
+      echo "Usage: pihole-stack restore <path-to-backup.tar.gz>" >&2
+      exit 1
+    fi
+    exec "${STACK_DIR}/scripts/backup.sh" --restore "$1"
+    ;;
+  blocklists)
+    exec "${STACK_DIR}/scripts/apply-blocklists.sh" "$@"
+    ;;
+  verify)
+    target_ip="${1:-$(detect_ip)}"
+    exec "${STACK_DIR}/scripts/verify-dns.sh" "${target_ip}"
+    ;;
+  info)
+    lan_ip="$(detect_ip)"
+    dash_port="80"
+    web_port="8080"
+    if [[ -f "${STACK_DIR}/.env" ]]; then
+      dash_port="$(grep -E '^DASHBOARD_PORT=' "${STACK_DIR}/.env" | cut -d= -f2 || echo 80)"
+      web_port="$(grep -E '^PIHOLE_WEB_PORT=' "${STACK_DIR}/.env" | cut -d= -f2 || echo 8080)"
+    fi
+    echo "Stack directory : ${STACK_DIR}"
+    echo "Raspberry Pi IP : ${lan_ip}"
+    echo "Companion UI    : http://${lan_ip}:${dash_port}"
+    echo "Pi-hole Admin   : http://${lan_ip}:${web_port}/admin"
+    echo "Env file        : ${STACK_DIR}/.env"
+    ;;
+  help|-h|--help)
+    cat <<'EOF'
+Pi-hole Command Center CLI (pihole-stack)
+
+Usage: pihole-stack <command> [args]
+
+Commands:
+  setup [flags]          Run automated Ubuntu + Docker + Pi-hole setup
+  info                   Show Pi IP, Companion UI URL, and Admin UI URL
+  status                 Show Docker container status and health
+  up / down / restart    Start, stop, or restart the Docker stack
+  logs [service]         Follow logs (default: pihole; or dashboard / unbound)
+  update                 Backup, pull latest images, rebuild, and restart
+  backup                 Create ./etc-pihole tar.gz + Teleporter zip backup
+  restore <archive>      Restore ./etc-pihole from a backup archive
+  blocklists [--strict]  Apply curated blocklists and refresh Gravity
+  verify [ip]            Verify DNS resolution, ad blocking, and web UIs
+EOF
+    ;;
+  *)
+    echo "Unknown command: ${cmd}. Run 'pihole-stack help'." >&2
+    exit 1
+    ;;
+esac
