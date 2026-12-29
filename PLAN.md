@@ -130,28 +130,30 @@ See [`docs/ROUTER_SETUP.md`](./docs/ROUTER_SETUP.md) for detailed instructions a
 - [ ] Confirm multiple devices show up as individual clients in Pi-hole.
 
 ### Phase 6: Curated Blocklists & Backups
-- [ ] Export a baseline backup in Pi-hole Admin (**Settings → Teleporter**).
-- [ ] Optionally add 1–2 curated blocklists (e.g., HaGeZi Multi Light/Normal or Firebog ticked lists) and refresh Gravity:
+- [ ] Export a baseline backup in Pi-hole Admin (**Settings → Teleporter**) or run the automated backup script:
   ```bash
-  docker exec pihole pihole updateGravity
+  ./scripts/backup.sh
   ```
-- [ ] Back up `./etc-pihole` periodically (it holds your full Pi-hole SQLite DB and TOML config).
+- [ ] Apply curated low-breakage blocklists (HaGeZi Multi Light + OISD Small) and refresh Gravity automatically (or from the Companion Dashboard **Blocklists & Rules → Update Gravity**):
+  ```bash
+  ./scripts/apply-blocklists.sh
+  ```
+- [ ] Back up `./etc-pihole` periodically (`./scripts/backup.sh` keeps the latest 7 archives + Teleporter export and supports `./scripts/backup.sh --restore <archive>`).
 
 ### Phase 7: Optional Upgrades (Roadmap)
-- [ ] **Local Recursive DNS (`Unbound`):**
-  1. Start with `docker compose --profile unbound up -d`.
-  2. Set `PIHOLE_UPSTREAMS=172.28.0.10#5335` in `.env`.
+- [ ] **Local Recursive DNS (`Unbound` — config & multi-arch image ready):**
+  1. Start with `docker compose --profile unbound up -d` (uses `klutchell/unbound:latest` with hardened `unbound/pi-hole.conf`).
+  2. Set `PIHOLE_UPSTREAMS=172.28.0.10#53` in `.env`.
   3. Restart Pi-hole: `docker compose up -d pihole`.
 - [ ] **Tailscale VPN:** Install Tailscale on the Pi 4 and set it as your Tailnet Global Nameserver for ad blocking on mobile data / travel Wi-Fi.
-- [ ] **Live API Auth in Dashboard:** Connect the Companion Dashboard directly to Pi-hole v6's `/api/auth` session token flow for live pause/resume and allow/block mutations directly from the custom UI.
+- [x] **Full Live API in Dashboard:** Companion Dashboard is fully wired to Pi-hole v6 REST API (`/api/auth`, `/api/stats/summary`, `/api/history`, `/api/stats/top_domains`, `/api/stats/top_clients`, `/api/queries`, `/api/domains`, `/api/lists`, `/api/action/gravity`) with session persistence, 15s auto-sync, and 401 expiry recovery.
 
 ---
 
 ## 5. Maintenance & Updates
 ```bash
-# Pull latest Pi-hole image and rebuild/restart stack
-docker compose pull
-docker compose up -d --build
+# Safe backup + pull latest images + rebuild/restart stack
+./scripts/update-stack.sh
 
 # View logs
 docker compose logs -f pihole

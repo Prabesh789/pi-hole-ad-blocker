@@ -20,8 +20,13 @@ When no live Pi-hole backend is reachable at `/pihole-api/`, the dashboard autom
 
 ## Connecting to Live Pi-hole v6 in Docker
 When launched with `docker compose up -d --build`:
-1. `dashboard/nginx.conf` proxies `/pihole-api/*` directly to `http://pihole:80/api/*` over the internal Docker bridge network (`pihole_net`), avoiding browser CORS issues.
-2. Click **Connect Live API** in the top bar (or authenticate with your `PIHOLE_PASSWORD`) to request a Pi-hole v6 session ID (`POST /pihole-api/auth`) and pull live summary stats (`GET /pihole-api/stats/summary`), blocking state (`GET/POST /pihole-api/dns/blocking`), and recent queries (`GET /pihole-api/queries`).
+1. `dashboard/nginx.conf` proxies `/pihole-api/*` directly to `http://pihole:80/api/*` over the internal Docker bridge network (`pihole_net`), avoiding browser CORS issues and allowing long-running Gravity updates (`proxy_read_timeout 180s`).
+2. Click **Connect Live API** in the top bar and enter your `PIHOLE_PASSWORD` to authenticate (`POST /pihole-api/auth`). Your session is stored in `sessionStorage` and auto-syncs every 15 seconds (toggleable).
+3. In Live Mode, the dashboard drives real Pi-hole v6 endpoints:
+   - **Overview:** `GET /stats/summary`, `GET /dns/blocking`, `POST /dns/blocking`, `GET /history`, `GET /stats/top_domains?blocked=true`, `GET /stats/top_clients`
+   - **Query Log:** `GET /queries` + 1-click Allow/Block via `POST /domains/{allow|deny}/exact`
+   - **Blocklists & Rules:** `GET/POST/PUT /lists`, `GET/POST/DELETE /domains`, and 1-click **Update Gravity** via `POST /action/gravity`
+   - **Session Safety:** Clean logout (`DELETE /auth`) and automatic re-auth prompt on HTTP 401 session expiry.
 
 ## Customizing the Skeleton App
 - `dashboard/src/App.tsx` — Layout, views (Overview, Query Log, Blocklists, Setup Checklist), and interactive controls.

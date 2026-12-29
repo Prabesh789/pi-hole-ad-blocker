@@ -21,7 +21,7 @@ export interface QueryEntry {
   timestamp: string;
   domain: string;
   client: string;
-  type: 'A' | 'AAAA' | 'HTTPS' | 'SVCB';
+  type: string;
   status: 'blocked' | 'allowed' | 'cached';
   replyMs: number;
 }
@@ -39,12 +39,15 @@ export interface BlocklistEntry {
   category: string;
   domains: number;
   enabled: boolean;
+  listType?: 'block' | 'allow';
+  isLive?: boolean;
 }
 
 export interface CustomRule {
   id: string;
   domain: string;
   type: 'allow' | 'deny';
+  kind?: 'exact' | 'regex';
   note: string;
   createdAt: string;
 }
@@ -55,4 +58,14 @@ export interface SetupStep {
   title: string;
   description: string;
   command?: string;
+}
+
+export interface LiveDashboardSnapshot {
+  stats: SummaryStats;
+  history: HourlyTrafficPoint[];
+  topBlocked: RankedItem[];
+  topClients: RankedItem[];
+  queries: QueryEntry[];
+  rules: CustomRule[];
+  blocklists: BlocklistEntry[];
 }

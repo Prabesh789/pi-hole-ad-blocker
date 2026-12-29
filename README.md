@@ -18,18 +18,24 @@ A complete, Dockerized **Pi-hole v6** whole-home ad & tracker blocker designed f
 pi-hole-ad-blocker/
 ├── PLAN.md                   # Complete phase-by-phase Docker + Ubuntu build plan
 ├── README.md                 # Project overview & quick start
-├── docker-compose.yml        # Pi-hole v6 + Companion Dashboard + optional Unbound
+├── docker-compose.yml        # Pi-hole v6 + Companion Dashboard + Unbound (with healthchecks)
 ├── .env.example              # Environment template (copy to .env)
+├── unbound/
+│   └── pi-hole.conf          # Hardened recursive DNS config for klutchell/unbound
 ├── docs/
 │   ├── ROUTER_SETUP.md       # Router DHCP/DNS rollout guide & troubleshooting
 │   └── UI_GUIDE.md           # Companion Dashboard & Pi-hole v6 UI guide
 ├── scripts/
 │   ├── prepare-ubuntu.sh     # Ubuntu Pi 4 port-53, Docker & UFW prep script
-│   └── verify-dns.sh         # Mac-side DNS & UI verification script
-└── dashboard/                # Companion Dashboard Skeleton App (React + Vite + Tailwind)
+│   ├── verify-dns.sh         # Mac-side DNS & UI verification script
+│   ├── apply-blocklists.sh   # Subscribe curated blocklists via v6 API + update Gravity
+│   ├── backup.sh             # Backup & restore ./etc-pihole + Teleporter export
+│   └── update-stack.sh       # Safe pre-update backup, image pull & rebuild
+└── dashboard/                # Companion Dashboard App (React + Vite + Tailwind)
     ├── Dockerfile            # Multi-stage Node build -> lightweight nginx:alpine
-    ├── nginx.conf            # SPA routing + /pihole-api/ proxy to Pi-hole v6
-    └── src/                  # Typed React components, Pi-hole v6 API client & mock mode
+    ├── nginx.conf            # SPA routing + /pihole-api/ proxy (with Gravity timeout)
+    ├── tests/                # Unit tests for Pi-hole v6 API client
+    └── src/                  # Typed React UI, full Pi-hole v6 API client & Demo Mode
 ```
 
 ## Quick Start

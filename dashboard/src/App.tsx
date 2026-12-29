@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Ban,
@@ -6,10 +6,12 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Copy,
+  DownloadCloud,
   ExternalLink,
   Globe,
   Layers,
   ListFilter,
+  LogOut,
   PauseCircle,
   PlayCircle,
   Plus,
@@ -36,19 +38,29 @@ import {
   TOP_CLIENTS,
 } from './data/mockData';
 import {
+  PiholeAuthError,
+  addLiveDomainRule,
+  addLiveList,
   authenticatePihole,
-  fetchLiveSummary,
+  deleteLiveDomainRule,
+  fetchLiveSnapshot,
+  logoutPihole,
   setLiveBlocking,
+  toggleLiveList,
+  triggerLiveGravity,
 } from './services/piholeApi';
 import type {
   BlocklistEntry,
   CustomRule,
+  HourlyTrafficPoint,
   QueryEntry,
+  RankedItem,
   SummaryStats,
   TabId,
 } from './types';
 
 const CHECKLIST_STORAGE_KEY = 'pihole-pi4-setup-checklist-v1';
+const SID_STORAGE_KEY = 'pihole-v6-session-sid';
 
 function formatCountdown(seconds: number | null): string {
   if (seconds === null || seconds <= 0) return '';
@@ -60,6 +72,9 @@ function formatCountdown(seconds: number | null): string {
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('overview');
   const [stats, setStats] = useState<SummaryStats>(INITIAL_STATS);
+  const [history, setHistory] = useState<HourlyTrafficPoint[]>(HOURLY_TRAFFIC);
+  const [topBlocked, setTopBlocked] = useState<RankedItem[]>(TOP_BLOCKED_DOMAINS);
+  const [topClients, setTopClients] = useState<RankedItem[]>(TOP_CLIENTS);
   const [queries, setQueries] = useState<QueryEntry[]>(INITIAL_QUERIES);
   const [blocklists, setBlocklists] = useState<BlocklistEntry[]>(INITIAL_BLOCKLISTS);
   const [rules, setRules] = useState<CustomRule[]>(INITIAL_RULES);
@@ -67,6 +82,9 @@ export default function App() {
   // Live API connection state
   const [mode, setMode] = useState<'demo' | 'live'>('demo');
   const [sid, setSid] = useState<string | null>(null);
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [apiPassword, setApiPassword] = useState('');
   const [connectError, setConnectError] = useState<string | null>(null);
@@ -76,9 +94,13 @@ export default function App() {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'blocked' | 'allowed'>('all');
 
-  // Quick rule inputs
+  // Quick rule & blocklist inputs
   const [quickDomain, setQuickDomain] = useState('');
   const [quickNote, setQuickNote] = useState('');
+  const [newListUrl, setNewListUrl] = useState('');
+  const [newListComment, setNewListComment] = useState('');
+  const [isUpdatingGravity, setIsUpdatingGravity] = useState(false);
+  const [gravityOutput, setGravityOutput] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   // Hovered chart bar
@@ -94,6 +116,101 @@ export default function App() {
     }
   });
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((curr) => (curr === msg ? null : curr));
+    }, 3500);
+  }, []);
+
+  const resetToDemoData = useCallback(() => {
+    setMode('demo');
+    setSid(null);
+    setLastSyncedAt(null);
+    setStats(INITIAL_STATS);
+    setHistory(HOURLY_TRAFFIC);
+    setTopBlocked(TOP_BLOCKED_DOMAINS);
+    setTopClients(TOP_CLIENTS);
+    setQueries(INITIAL_QUERIES);
+    setBlocklists(INITIAL_BLOCKLISTS);
+    setRules(INITIAL_RULES);
+    try {
+      sessionStorage.removeItem(SID_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleApiError = useCallback(
+    (err: unknown, fallbackMessage: string) => {
+      if (err instanceof PiholeAuthError) {
+        resetToDemoData();
+        setConnectError('Your Pi-hole v6 session expired. Sign in again to resume live mode.');
+        setConnectOpen(true);
+        showToast('Session expired — please reconnect');
+        return;
+      }
+      showToast(err instanceof Error ? err.message : fallbackMessage);
+    },
+    [resetToDemoData, showToast]
+  );
+
+  const syncLiveSnapshot = useCallback(async (sessionId: string) => {
+    const snapshot = await fetchLiveSnapshot(sessionId);
+    setStats(snapshot.stats);
+    setHistory(snapshot.history);
+    setTopBlocked(snapshot.topBlocked);
+    setTopClients(snapshot.topClients);
+    setQueries(snapshot.queries);
+    setRules(snapshot.rules);
+    setBlocklists(snapshot.blocklists);
+    setLastSyncedAt(new Date().toTimeString().slice(0, 8));
+  }, []);
+
+  // Restore saved session on load if still valid
+  useEffect(() => {
+    let savedSid: string | null = null;
+    try {
+      savedSid = sessionStorage.getItem(SID_STORAGE_KEY);
+    } catch {
+      savedSid = null;
+    }
+    if (!savedSid) return;
+
+    let cancelled = false;
+    syncLiveSnapshot(savedSid)
+      .then(() => {
+        if (!cancelled) {
+          setSid(savedSid);
+          setMode('live');
+        }
+      })
+      .catch(() => {
+        try {
+          sessionStorage.removeItem(SID_STORAGE_KEY);
+        } catch {
+          // Ignore storage errors
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [syncLiveSnapshot]);
+
+  // Auto-refresh in live mode every 15s
+  useEffect(() => {
+    if (mode !== 'live' || !sid || !autoRefresh) return;
+    const interval = window.setInterval(() => {
+      syncLiveSnapshot(sid).catch((err) => {
+        if (err instanceof PiholeAuthError) {
+          handleApiError(err, 'Session expired');
+        }
+      });
+    }, 15000);
+    return () => window.clearInterval(interval);
+  }, [mode, sid, autoRefresh, syncLiveSnapshot, handleApiError]);
 
   useEffect(() => {
     try {
@@ -117,13 +234,6 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [stats.blockingEnabled, stats.pauseRemainingSeconds]);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((curr) => (curr === msg ? null : curr));
-    }, 3000);
-  };
-
   const piholeAdminUrl = useMemo(() => {
     if (typeof window === 'undefined') return 'http://localhost:8080/admin';
     const host = window.location.hostname || 'localhost';
@@ -144,29 +254,35 @@ export default function App() {
   }, [queries, searchTerm, statusFilter]);
 
   const maxTraffic = useMemo(() => {
-    return Math.max(...HOURLY_TRAFFIC.map((p) => p.allowed + p.blocked), 1);
-  }, []);
+    return Math.max(...history.map((p) => p.allowed + p.blocked), 1);
+  }, [history]);
 
   const completedCount = useMemo(() => {
     return SETUP_STEPS.filter((step) => completedSteps[step.id]).length;
   }, [completedSteps]);
 
+  const recommendedUnsubscribedLists = useMemo(() => {
+    if (mode !== 'live') return [];
+    const existingUrls = new Set(blocklists.map((l) => l.url.trim().toLowerCase()));
+    return INITIAL_BLOCKLISTS.filter(
+      (item) => !existingUrls.has(item.url.trim().toLowerCase())
+    );
+  }, [mode, blocklists]);
+
   const handleToggleBlocking = async (enable: boolean, durationSeconds: number | null = null) => {
     if (mode === 'live' && sid) {
       try {
         await setLiveBlocking(sid, enable, durationSeconds);
-        const refreshed = await fetchLiveSummary(sid);
-        setStats(refreshed);
+        await syncLiveSnapshot(sid);
         showToast(
           enable
             ? 'Pi-hole DNS blocking resumed'
             : `Pi-hole paused for ${Math.round((durationSeconds ?? 300) / 60)} min`
         );
-        return;
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to update Pi-hole');
-        return;
+        handleApiError(err, 'Failed to update Pi-hole blocking status');
       }
+      return;
     }
 
     setStats((prev) => ({
@@ -187,10 +303,14 @@ export default function App() {
     setIsConnecting(true);
     try {
       const sessionId = await authenticatePihole(apiPassword);
-      const liveStats = await fetchLiveSummary(sessionId);
+      await syncLiveSnapshot(sessionId);
       setSid(sessionId);
-      setStats(liveStats);
       setMode('live');
+      try {
+        sessionStorage.setItem(SID_STORAGE_KEY, sessionId);
+      } catch {
+        // Ignore storage errors
+      }
       setConnectOpen(false);
       setApiPassword('');
       showToast('Connected to live Pi-hole v6 API');
@@ -205,14 +325,24 @@ export default function App() {
     }
   };
 
+  const handleDisconnectLive = async () => {
+    if (sid) {
+      await logoutPihole(sid);
+    }
+    resetToDemoData();
+    showToast('Disconnected — switched to Skeleton Preview Mode');
+  };
+
   const handleRefreshStats = async () => {
     if (mode === 'live' && sid) {
+      setIsRefreshing(true);
       try {
-        const liveStats = await fetchLiveSummary(sid);
-        setStats(liveStats);
-        showToast('Live metrics refreshed');
-      } catch {
-        showToast('Refresh failed — check Pi-hole container');
+        await syncLiveSnapshot(sid);
+        showToast('Live metrics, queries & lists refreshed');
+      } catch (err) {
+        handleApiError(err, 'Refresh failed — check Pi-hole container');
+      } finally {
+        setIsRefreshing(false);
       }
       return;
     }
@@ -232,23 +362,73 @@ export default function App() {
     showToast('Simulated new DNS queries (Demo Mode)');
   };
 
-  const handleAddRule = (type: 'allow' | 'deny') => {
+  const handleAddRule = async (type: 'allow' | 'deny') => {
     const clean = quickDomain.trim().toLowerCase();
     if (!clean) return;
+
+    const note =
+      quickNote.trim() || (type === 'allow' ? 'Added to allowlist' : 'Added to denylist');
+
+    if (mode === 'live' && sid) {
+      try {
+        await addLiveDomainRule(sid, type, clean, note);
+        await syncLiveSnapshot(sid);
+        setQuickDomain('');
+        setQuickNote('');
+        showToast(`${type === 'allow' ? 'Allowlisted' : 'Blocked'} ${clean} on Pi-hole`);
+      } catch (err) {
+        handleApiError(err, `Failed to ${type} ${clean}`);
+      }
+      return;
+    }
+
     const nextRule: CustomRule = {
       id: `rule-${Date.now()}`,
       domain: clean,
       type,
-      note: quickNote.trim() || (type === 'allow' ? 'Added to allowlist' : 'Added to denylist'),
+      kind: 'exact',
+      note,
       createdAt: new Date().toISOString().slice(0, 10),
     };
     setRules((prev) => [nextRule, ...prev]);
     setQuickDomain('');
     setQuickNote('');
-    showToast(`${type === 'allow' ? 'Allowlisted' : 'Blocked'} ${clean}`);
+    showToast(`${type === 'allow' ? 'Allowlisted' : 'Blocked'} ${clean} (Demo Mode)`);
   };
 
-  const handleQueryAction = (query: QueryEntry, action: 'allow' | 'deny') => {
+  const handleDeleteRule = async (rule: CustomRule) => {
+    if (mode === 'live' && sid) {
+      try {
+        await deleteLiveDomainRule(sid, rule.type, rule.domain, rule.kind ?? 'exact');
+        await syncLiveSnapshot(sid);
+        showToast(`Removed ${rule.domain} from Pi-hole`);
+      } catch (err) {
+        handleApiError(err, `Failed to remove ${rule.domain}`);
+      }
+      return;
+    }
+
+    setRules((prev) => prev.filter((item) => item.id !== rule.id));
+    showToast(`Removed ${rule.domain} (Demo Mode)`);
+  };
+
+  const handleQueryAction = async (query: QueryEntry, action: 'allow' | 'deny') => {
+    if (mode === 'live' && sid) {
+      try {
+        await addLiveDomainRule(
+          sid,
+          action,
+          query.domain,
+          `Added from Query Log (${query.client})`
+        );
+        await syncLiveSnapshot(sid);
+        showToast(`${action === 'allow' ? 'Allowed' : 'Blocked'} ${query.domain} on Pi-hole`);
+      } catch (err) {
+        handleApiError(err, `Failed to ${action} ${query.domain}`);
+      }
+      return;
+    }
+
     setQueries((prev) =>
       prev.map((item) =>
         item.id === query.id
@@ -263,13 +443,93 @@ export default function App() {
           id: `rule-${Date.now()}`,
           domain: query.domain,
           type: action,
+          kind: 'exact',
           note: `Added from Query Log (${query.client})`,
           createdAt: new Date().toISOString().slice(0, 10),
         },
         ...prev,
       ];
     });
-    showToast(`${action === 'allow' ? 'Allowed' : 'Blocked'} ${query.domain}`);
+    showToast(`${action === 'allow' ? 'Allowed' : 'Blocked'} ${query.domain} (Demo Mode)`);
+  };
+
+  const handleToggleBlocklist = async (list: BlocklistEntry) => {
+    const nextEnabled = !list.enabled;
+
+    if (mode === 'live' && sid) {
+      try {
+        await toggleLiveList(sid, list.url, nextEnabled, list.listType ?? 'block');
+        await syncLiveSnapshot(sid);
+        showToast(
+          `${nextEnabled ? 'Enabled' : 'Disabled'} ${list.name} — run Gravity Update to apply`
+        );
+      } catch (err) {
+        handleApiError(err, `Failed to update ${list.name}`);
+      }
+      return;
+    }
+
+    setBlocklists((prev) =>
+      prev.map((item) =>
+        item.id === list.id ? { ...item, enabled: nextEnabled } : item
+      )
+    );
+    showToast(`${nextEnabled ? 'Enabled' : 'Disabled'} ${list.name} (Demo Mode)`);
+  };
+
+  const handleAddBlocklist = async (urlToAdd: string, commentToAdd?: string) => {
+    const cleanUrl = urlToAdd.trim();
+    if (!cleanUrl) return;
+
+    if (mode === 'live' && sid) {
+      try {
+        await addLiveList(sid, cleanUrl, commentToAdd);
+        await syncLiveSnapshot(sid);
+        setNewListUrl('');
+        setNewListComment('');
+        showToast('Blocklist added — run Gravity Update to download domains');
+      } catch (err) {
+        handleApiError(err, 'Failed to add blocklist');
+      }
+      return;
+    }
+
+    setBlocklists((prev) => [
+      {
+        id: `bl-${Date.now()}`,
+        name: commentToAdd?.trim() || cleanUrl,
+        url: cleanUrl,
+        category: 'Custom List',
+        domains: 0,
+        enabled: true,
+        listType: 'block',
+      },
+      ...prev,
+    ]);
+    setNewListUrl('');
+    setNewListComment('');
+    showToast('Blocklist added (Demo Mode)');
+  };
+
+  const handleRunGravity = async () => {
+    if (mode !== 'live' || !sid) {
+      showToast('Simulated Gravity refresh (Demo Mode) — connect live API to update Pi-hole');
+      return;
+    }
+
+    setIsUpdatingGravity(true);
+    setGravityOutput(null);
+    try {
+      const output = await triggerLiveGravity(sid);
+      const trimmed = output.trim().split('\n').slice(-18).join('\n');
+      setGravityOutput(trimmed || 'Gravity update completed.');
+      await syncLiveSnapshot(sid);
+      showToast('Pi-hole Gravity update complete');
+    } catch (err) {
+      handleApiError(err, 'Gravity update failed');
+    } finally {
+      setIsUpdatingGravity(false);
+    }
   };
 
   const handleCopyCommand = async (id: string, cmd: string) => {
@@ -292,7 +552,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col lg:flex-row">
       {/* Sidebar */}
-      <aside className="lg:w-64 lg:shrink-0 border-b lg:border-b-0 lg:border-r border-slate-800/80 bg-slate-900/60 backdrop-blur">
+      <aside className="lg:w-64 lg:shrink-0 border-b lg:border-b-0 lg:border-r border-slate-800/80 bg-slate-900/60 backdrop-blur flex flex-col">
         <div className="p-5 flex items-center justify-between lg:block">
           <div className="flex items-center gap-3">
             <div className="h-10 w-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
@@ -357,6 +617,12 @@ export default function App() {
                 {stats.domainsOnBlocklist.toLocaleString()}
               </span>
             </div>
+            {lastSyncedAt && (
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-400">Last Synced</span>
+                <span className="font-mono text-cyan-300">{lastSyncedAt}</span>
+              </div>
+            )}
             <a
               href={piholeAdminUrl}
               target="_blank"
@@ -374,7 +640,7 @@ export default function App() {
       <main className="flex-1 min-w-0">
         {/* Top Bar */}
         <header className="sticky top-0 z-20 border-b border-slate-800/80 bg-slate-950/85 backdrop-blur px-5 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <span
               className={`inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-medium border ${
                 stats.blockingEnabled
@@ -402,23 +668,47 @@ export default function App() {
               <Wifi className="h-3 w-3" />
               {mode === 'live' ? 'Live Pi-hole API' : 'Skeleton Preview Mode'}
             </span>
+
+            {mode === 'live' && (
+              <button
+                onClick={() => setAutoRefresh((prev) => !prev)}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                  autoRefresh
+                    ? 'bg-slate-900 text-emerald-300 border-emerald-500/30'
+                    : 'bg-slate-900 text-slate-400 border-slate-700'
+                }`}
+              >
+                Auto-sync: {autoRefresh ? '15s' : 'Off'}
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
             <button
               onClick={handleRefreshStats}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+              disabled={isRefreshing}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
               Refresh
             </button>
-            <button
-              onClick={() => setConnectOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-colors cursor-pointer"
-            >
-              <Shield className="h-3.5 w-3.5" />
-              {mode === 'live' ? 'Reconnect API' : 'Connect Live API'}
-            </button>
+            {mode === 'live' ? (
+              <button
+                onClick={handleDisconnectLive}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Disconnect
+              </button>
+            ) : (
+              <button
+                onClick={() => setConnectOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-colors cursor-pointer"
+              >
+                <Shield className="h-3.5 w-3.5" />
+                Connect Live API
+              </button>
+            )}
           </div>
         </header>
 
@@ -494,7 +784,7 @@ export default function App() {
                         24-Hour DNS Traffic
                       </h2>
                       <p className="text-xs text-slate-400">
-                        Allowed vs. blocked queries sampled every 2 hours
+                        Allowed vs. blocked queries aggregated in 2-hour windows
                       </p>
                     </div>
                     <div className="flex items-center gap-4 text-xs text-slate-400">
@@ -509,48 +799,54 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="flex-1 flex items-end gap-2 sm:gap-3 h-52 pt-4">
-                    {HOURLY_TRAFFIC.map((point, idx) => {
-                      const total = point.allowed + point.blocked;
-                      const heightPct = (total / maxTraffic) * 100;
-                      const blockedPct = (point.blocked / total) * 100;
-                      const isHovered = hoveredHour === idx;
-                      return (
-                        <div
-                          key={point.hour}
-                          onMouseEnter={() => setHoveredHour(idx)}
-                          onMouseLeave={() => setHoveredHour(null)}
-                          className="relative flex-1 h-full flex flex-col items-center justify-end group"
-                        >
-                          {isHovered && (
-                            <div className="absolute -top-2 -translate-y-full z-10 px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-[11px] whitespace-nowrap shadow-xl pointer-events-none">
-                              <p className="font-semibold text-white">{point.hour}</p>
-                              <p className="text-cyan-300">
-                                Allowed: {point.allowed.toLocaleString()}
-                              </p>
-                              <p className="text-rose-300">
-                                Blocked: {point.blocked.toLocaleString()}
-                              </p>
-                            </div>
-                          )}
-
+                  {history.length === 0 ? (
+                    <div className="flex-1 h-52 flex items-center justify-center text-xs text-slate-500">
+                      No historical query intervals reported yet. Traffic will appear once devices send DNS queries.
+                    </div>
+                  ) : (
+                    <div className="flex-1 flex items-end gap-2 sm:gap-3 h-52 pt-4">
+                      {history.map((point, idx) => {
+                        const total = point.allowed + point.blocked;
+                        const heightPct = total > 0 ? Math.max((total / maxTraffic) * 100, 4) : 2;
+                        const blockedPct = total > 0 ? (point.blocked / total) * 100 : 0;
+                        const isHovered = hoveredHour === idx;
+                        return (
                           <div
-                            className="w-full max-w-9 rounded-t-md overflow-hidden flex flex-col justify-end bg-slate-800/40 transition-all duration-200 group-hover:brightness-110"
-                            style={{ height: `${heightPct}%` }}
+                            key={`${point.hour}-${idx}`}
+                            onMouseEnter={() => setHoveredHour(idx)}
+                            onMouseLeave={() => setHoveredHour(null)}
+                            className="relative flex-1 h-full flex flex-col items-center justify-end group"
                           >
+                            {isHovered && (
+                              <div className="absolute -top-2 -translate-y-full z-10 px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-[11px] whitespace-nowrap shadow-xl pointer-events-none">
+                                <p className="font-semibold text-white">{point.hour}</p>
+                                <p className="text-cyan-300">
+                                  Allowed: {point.allowed.toLocaleString()}
+                                </p>
+                                <p className="text-rose-300">
+                                  Blocked: {point.blocked.toLocaleString()}
+                                </p>
+                              </div>
+                            )}
+
                             <div
-                              className="w-full bg-rose-500/85"
-                              style={{ height: `${blockedPct}%` }}
-                            />
-                            <div className="w-full flex-1 bg-cyan-500/75" />
+                              className="w-full max-w-9 rounded-t-md overflow-hidden flex flex-col justify-end bg-slate-800/40 transition-all duration-200 group-hover:brightness-110"
+                              style={{ height: `${heightPct}%` }}
+                            >
+                              <div
+                                className="w-full bg-rose-500/85"
+                                style={{ height: `${blockedPct}%` }}
+                              />
+                              <div className="w-full flex-1 bg-cyan-500/75" />
+                            </div>
+                            <span className="mt-2 text-[10px] font-mono text-slate-500">
+                              {point.hour.slice(0, 2)}h
+                            </span>
                           </div>
-                          <span className="mt-2 text-[10px] font-mono text-slate-500">
-                            {point.hour.slice(0, 2)}h
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 {/* Quick Controls */}
@@ -635,63 +931,73 @@ export default function App() {
                   <h2 className="text-sm font-semibold text-white mb-4">
                     Top Blocked Domains
                   </h2>
-                  <div className="space-y-3.5">
-                    {TOP_BLOCKED_DOMAINS.map((item) => {
-                      const pct = Math.round(
-                        (item.count / TOP_BLOCKED_DOMAINS[0].count) * 100
-                      );
-                      return (
-                        <div key={item.name} className="space-y-1.5">
-                          <div className="flex items-center justify-between text-xs gap-2">
-                            <span className="font-mono text-slate-200 truncate">
-                              {item.name}
-                            </span>
-                            <span className="font-mono text-rose-300 shrink-0">
-                              {item.count.toLocaleString()}
-                            </span>
+                  {topBlocked.length === 0 ? (
+                    <p className="text-xs text-slate-500">No blocked domains recorded yet.</p>
+                  ) : (
+                    <div className="space-y-3.5">
+                      {topBlocked.map((item) => {
+                        const maxCount = Math.max(topBlocked[0]?.count ?? 1, 1);
+                        const pct = Math.round((item.count / maxCount) * 100);
+                        return (
+                          <div key={item.name} className="space-y-1.5">
+                            <div className="flex items-center justify-between text-xs gap-2">
+                              <span className="font-mono text-slate-200 truncate">
+                                {item.name}
+                              </span>
+                              <span className="font-mono text-rose-300 shrink-0">
+                                {item.count.toLocaleString()}
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-rose-500/80"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
                           </div>
-                          <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                            <div
-                              className="h-full rounded-full bg-rose-500/80"
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
                   <h2 className="text-sm font-semibold text-white mb-4">
                     Top Network Clients
                   </h2>
-                  <div className="space-y-3.5">
-                    {TOP_CLIENTS.map((item) => {
-                      const pct = Math.round((item.count / TOP_CLIENTS[0].count) * 100);
-                      return (
-                        <div key={item.name} className="space-y-1.5">
-                          <div className="flex items-center justify-between text-xs gap-2">
-                            <div className="truncate">
-                              <span className="text-slate-200 font-medium">{item.name}</span>
-                              <span className="ml-2 font-mono text-slate-500">
-                                {item.sublabel}
+                  {topClients.length === 0 ? (
+                    <p className="text-xs text-slate-500">No active clients recorded yet.</p>
+                  ) : (
+                    <div className="space-y-3.5">
+                      {topClients.map((item) => {
+                        const maxCount = Math.max(topClients[0]?.count ?? 1, 1);
+                        const pct = Math.round((item.count / maxCount) * 100);
+                        return (
+                          <div key={`${item.name}-${item.sublabel ?? ''}`} className="space-y-1.5">
+                            <div className="flex items-center justify-between text-xs gap-2">
+                              <div className="truncate">
+                                <span className="text-slate-200 font-medium">{item.name}</span>
+                                {item.sublabel && (
+                                  <span className="ml-2 font-mono text-slate-500">
+                                    {item.sublabel}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-mono text-cyan-300 shrink-0">
+                                {item.count.toLocaleString()}
                               </span>
                             </div>
-                            <span className="font-mono text-cyan-300 shrink-0">
-                              {item.count.toLocaleString()}
-                            </span>
+                            <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-cyan-500/80"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
                           </div>
-                          <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                            <div
-                              className="h-full rounded-full bg-cyan-500/80"
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </section>
             </>
@@ -744,6 +1050,7 @@ export default function App() {
                       <th className="py-3 px-4 font-medium">Type</th>
                       <th className="py-3 px-4 font-medium">Domain</th>
                       <th className="py-3 px-4 font-medium">Client</th>
+                      <th className="py-3 px-4 font-medium">Reply</th>
                       <th className="py-3 px-4 font-medium">Status</th>
                       <th className="py-3 px-4 font-medium text-right">Action</th>
                     </tr>
@@ -758,6 +1065,9 @@ export default function App() {
                         <td className="py-3 px-4 font-mono text-slate-100">{q.domain}</td>
                         <td className="py-3 px-4 text-slate-400 whitespace-nowrap">
                           {q.client}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-slate-400 whitespace-nowrap">
+                          {q.replyMs > 0 ? `${q.replyMs} ms` : '—'}
                         </td>
                         <td className="py-3 px-4">
                           <span
@@ -793,7 +1103,7 @@ export default function App() {
                     ))}
                     {filteredQueries.length === 0 && (
                       <tr>
-                        <td colSpan={6} className="py-10 text-center text-slate-500">
+                        <td colSpan={7} className="py-10 text-center text-slate-500">
                           No queries match your current filter.
                         </td>
                       </tr>
@@ -807,13 +1117,71 @@ export default function App() {
           {/* BLOCKLISTS & RULES TAB */}
           {activeTab === 'lists' && (
             <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Curated Blocklists */}
+              {/* Blocklists & Gravity */}
               <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
-                <div>
-                  <h2 className="text-sm font-semibold text-white">Curated Blocklists</h2>
-                  <p className="text-xs text-slate-400">
-                    Recommended low-breakage lists for Pi-hole v6
-                  </p>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-white">
+                      {mode === 'live' ? 'Subscribed Blocklists' : 'Curated Blocklists'}
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      {mode === 'live'
+                        ? 'Toggle lists or add URLs, then run Gravity Update'
+                        : 'Recommended low-breakage lists for Pi-hole v6'}
+                    </p>
+                  </div>
+                  <button
+                    onClick={handleRunGravity}
+                    disabled={isUpdatingGravity}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-50 text-cyan-300 border border-cyan-500/30 transition-colors cursor-pointer"
+                  >
+                    <DownloadCloud
+                      className={`h-3.5 w-3.5 ${isUpdatingGravity ? 'animate-pulse' : ''}`}
+                    />
+                    {isUpdatingGravity ? 'Updating Gravity...' : 'Update Gravity'}
+                  </button>
+                </div>
+
+                {gravityOutput && (
+                  <div className="rounded-xl border border-cyan-500/30 bg-slate-950 p-3 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-cyan-300">
+                      <span className="font-semibold">Latest Gravity Output</span>
+                      <button
+                        onClick={() => setGravityOutput(null)}
+                        className="text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    <pre className="text-[11px] font-mono text-slate-300 whitespace-pre-wrap max-h-40 overflow-y-auto">
+                      {gravityOutput}
+                    </pre>
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 space-y-2.5">
+                  <input
+                    type="url"
+                    value={newListUrl}
+                    onChange={(e) => setNewListUrl(e.target.value)}
+                    placeholder="Add blocklist URL (https://...)"
+                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500/60"
+                  />
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newListComment}
+                      onChange={(e) => setNewListComment(e.target.value)}
+                      placeholder="Label / comment (optional)"
+                      className="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500/60"
+                    />
+                    <button
+                      onClick={() => handleAddBlocklist(newListUrl, newListComment)}
+                      className="shrink-0 inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 cursor-pointer"
+                    >
+                      <Plus className="h-3.5 w-3.5" /> Add List
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-3">
@@ -833,22 +1201,13 @@ export default function App() {
                           {list.url}
                         </p>
                         <p className="mt-1.5 text-xs text-slate-400">
-                          ~{list.domains.toLocaleString()} domains
+                          {list.domains > 0
+                            ? `${list.domains.toLocaleString()} domains`
+                            : 'Pending Gravity download'}
                         </p>
                       </div>
                       <button
-                        onClick={() => {
-                          setBlocklists((prev) =>
-                            prev.map((item) =>
-                              item.id === list.id
-                                ? { ...item, enabled: !item.enabled }
-                                : item
-                            )
-                          );
-                          showToast(
-                            `${list.enabled ? 'Disabled' : 'Enabled'} ${list.name}`
-                          );
-                        }}
+                        onClick={() => handleToggleBlocklist(list)}
                         className={`shrink-0 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
                           list.enabled
                             ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
@@ -859,7 +1218,39 @@ export default function App() {
                       </button>
                     </div>
                   ))}
+                  {blocklists.length === 0 && (
+                    <p className="text-xs text-slate-500 py-4 text-center">
+                      No blocklists configured yet. Add one above or pick a curated list below.
+                    </p>
+                  )}
                 </div>
+
+                {recommendedUnsubscribedLists.length > 0 && (
+                  <div className="border-t border-slate-800 pt-4 space-y-2.5">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                      1-Click Recommended Lists
+                    </h3>
+                    {recommendedUnsubscribedLists.map((rec) => (
+                      <div
+                        key={rec.id}
+                        className="rounded-xl border border-slate-800/80 bg-slate-950/40 px-3.5 py-2.5 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-slate-200">{rec.name}</p>
+                          <p className="text-[11px] font-mono text-slate-500 truncate">
+                            {rec.url}
+                          </p>
+                        </div>
+                        <button
+                          onClick={() => handleAddBlocklist(rec.url, rec.name)}
+                          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 cursor-pointer"
+                        >
+                          <Plus className="h-3 w-3" /> Subscribe
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Custom Allow / Deny Rules */}
@@ -921,6 +1312,11 @@ export default function App() {
                           >
                             {rule.type}
                           </span>
+                          {rule.kind === 'regex' && (
+                            <span className="text-[10px] uppercase font-semibold px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300">
+                              regex
+                            </span>
+                          )}
                           <span className="font-mono text-xs text-white truncate">
                             {rule.domain}
                           </span>
@@ -928,9 +1324,7 @@ export default function App() {
                         <p className="text-xs text-slate-400 mt-1">{rule.note}</p>
                       </div>
                       <button
-                        onClick={() =>
-                          setRules((prev) => prev.filter((item) => item.id !== rule.id))
-                        }
+                        onClick={() => handleDeleteRule(rule)}
                         aria-label={`Remove ${rule.domain}`}
                         className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-slate-800 transition-colors cursor-pointer"
                       >
@@ -938,6 +1332,11 @@ export default function App() {
                       </button>
                     </div>
                   ))}
+                  {rules.length === 0 && (
+                    <p className="text-xs text-slate-500 py-4 text-center">
+                      No custom allow/block rules yet.
+                    </p>
+                  )}
                 </div>
               </div>
             </section>

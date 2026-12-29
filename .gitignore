@@ -2,9 +2,10 @@
 .env
 .env.local
 
-# Pi-hole persistent runtime data
+# Pi-hole persistent runtime data & local backups
 etc-pihole/
 etc-dnsmasq.d/
+backups/
 
 # Dashboard dependencies & build artifacts
 dashboard/node_modules/
