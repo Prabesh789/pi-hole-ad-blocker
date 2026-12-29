@@ -1,0 +1,17 @@
+# Secrets & runtime config
+.env
+.env.local
+
+# Pi-hole persistent runtime data
+etc-pihole/
+etc-dnsmasq.d/
+
+# Dashboard dependencies & build artifacts
+dashboard/node_modules/
+dashboard/dist/
+*.tsbuildinfo
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
