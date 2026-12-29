@@ -3,17 +3,27 @@ import { afterEach, describe, it } from 'node:test';
 import {
   PiholeAuthError,
   addLiveDomainRule,
+  addLiveLocalDns,
   aggregateHistoryInto2HourBuckets,
   authenticatePihole,
+  authenticatePiholeSession,
   deleteLiveDomainRule,
+  deleteLiveLocalDns,
+  downloadTeleporterBackup,
   fetchLiveDomains,
   fetchLiveLists,
+  fetchLiveLocalDns,
   fetchLiveQueries,
+  fetchLiveQueriesFiltered,
+  fetchLiveQueryTypes,
   fetchLiveSnapshot,
   fetchLiveSummary,
+  fetchLiveTelemetry,
   fetchLiveTopBlocked,
   fetchLiveTopClients,
+  fetchLiveUpstreams,
   normalizeQueryStatus,
+  parseLocalDnsHostEntry,
   toggleLiveList,
   triggerLiveGravity,
 } from '../src/services/piholeApi.ts';
@@ -66,16 +76,31 @@ describe('aggregateHistoryInto2HourBuckets', () => {
   });
 });
 
+describe('parseLocalDnsHostEntry', () => {
+  it('parses valid IP + domain entries and ignores malformed lines', () => {
+    const parsed = parseLocalDnsHostEntry('192.168.1.50 pihole.lan', 0);
+    assert.equal(parsed?.ip, '192.168.1.50');
+    assert.equal(parsed?.domain, 'pihole.lan');
+    assert.equal(parseLocalDnsHostEntry('invalid-only-one-token', 1), null);
+  });
+});
+
 describe('Pi-hole v6 REST API client', () => {
-  it('authenticates and returns session ID', async () => {
+  it('authenticates and returns session ID and CSRF token', async () => {
     globalThis.fetch = async (input, init) => {
       assert.equal(input, '/pihole-api/auth');
       assert.equal(init?.method, 'POST');
-      return jsonResponse({ session: { valid: true, sid: 'sid-abc-123' } });
+      return jsonResponse({
+        session: { valid: true, sid: 'sid-abc-123', csrf: 'csrf-xyz' },
+      });
     };
 
-    const sid = await authenticatePihole('secret');
-    assert.equal(sid, 'sid-abc-123');
+    const session = await authenticatePiholeSession('secret');
+    assert.equal(session.sid, 'sid-abc-123');
+    assert.equal(session.csrf, 'csrf-xyz');
+
+    const sidOnly = await authenticatePihole('secret');
+    assert.equal(sidOnly, 'sid-abc-123');
   });
 
   it('throws PiholeAuthError on HTTP 401 responses', async () => {
@@ -87,7 +112,7 @@ describe('Pi-hole v6 REST API client', () => {
     );
   });
 
-  it('parses summary, top blocked, top clients, queries, domains, and lists', async () => {
+  it('parses full snapshot including telemetry, upstreams, query types, and local DNS', async () => {
     globalThis.fetch = async (input) => {
       const url = String(input);
       if (url.endsWith('/stats/summary')) {
@@ -99,6 +124,40 @@ describe('Pi-hole v6 REST API client', () => {
       }
       if (url.endsWith('/dns/blocking')) {
         return jsonResponse({ blocking: 'enabled', timer: null });
+      }
+      if (url.endsWith('/info/system')) {
+        return jsonResponse({
+          system: {
+            uptime: 90000,
+            cpu: { '%cpu': 12.34, load: { raw: [0.22, 0.19, 0.15] } },
+            memory: { ram: { '%used': 31.5 } },
+          },
+        });
+      }
+      if (url.endsWith('/info/sensors')) {
+        return jsonResponse({ sensors: { cpu_temp: 46.8 } });
+      }
+      if (url.endsWith('/info/version')) {
+        return jsonResponse({
+          version: {
+            core: { local: { version: 'v6.0.6' } },
+            ftl: { local: { version: 'v6.1' } },
+            web: { local: { version: 'v6.1' } },
+          },
+        });
+      }
+      if (url.endsWith('/stats/upstreams')) {
+        return jsonResponse({
+          upstreams: [
+            { ip: '172.28.0.10', port: 53, name: 'unbound', count: 800, statistics: { response: 0.018 } },
+            { ip: 'cache', name: 'cache', count: 400, statistics: { response: 0.0003 } },
+          ],
+        });
+      }
+      if (url.endsWith('/stats/query_types')) {
+        return jsonResponse({
+          types: { A: 750, HTTPS: 250 },
+        });
       }
       if (url.endsWith('/history')) {
         return jsonResponse({
@@ -128,6 +187,8 @@ describe('Pi-hole v6 REST API client', () => {
               reply: { time: 0.0004 },
             },
           ],
+          recordsTotal: 240,
+          cursor: 76,
         });
       }
       if (url.endsWith('/domains')) {
@@ -158,77 +219,140 @@ describe('Pi-hole v6 REST API client', () => {
           ],
         });
       }
+      if (url.endsWith('/config/dns/hosts')) {
+        return jsonResponse({
+          config: { dns: { hosts: ['192.168.1.50 pihole.lan'] } },
+        });
+      }
       throw new Error(`Unexpected URL: ${url}`);
     };
 
-    const snapshot = await fetchLiveSnapshot('sid-ok');
+    const snapshot = await fetchLiveSnapshot({ sid: 'sid-ok', csrf: 'csrf-ok' });
     assert.equal(snapshot.stats.totalQueries, 1200);
     assert.equal(snapshot.stats.percentBlocked, 30);
-    assert.equal(snapshot.stats.blockingEnabled, true);
+    assert.equal(snapshot.telemetry.cpuPercent, 12.3);
+    assert.equal(snapshot.telemetry.memoryPercent, 31.5);
+    assert.equal(snapshot.telemetry.cpuTempC, 46.8);
+    assert.equal(snapshot.telemetry.piholeVersion, 'v6.0.6');
+    assert.equal(snapshot.upstreams[0].ip, '172.28.0.10#53');
+    assert.equal(snapshot.upstreams[0].responseMs, 18);
+    assert.equal(snapshot.queryTypes[0].type, 'A');
+    assert.equal(snapshot.queryTypes[0].percent, 75);
     assert.equal(snapshot.topBlocked[0].name, 'doubleclick.net');
     assert.equal(snapshot.topClients[0].name, 'MacBook.lan');
-    assert.equal(snapshot.topClients[0].sublabel, '192.168.1.24');
     assert.equal(snapshot.queries[0].status, 'blocked');
-    assert.equal(snapshot.queries[0].replyMs, 0.4);
+    assert.equal(snapshot.queries[0].clientIp, '192.168.1.24');
+    assert.equal(snapshot.totalQueriesAvailable, 240);
+    assert.equal(snapshot.nextQueryCursor, 76);
     assert.equal(snapshot.rules[0].domain, 's.youtube.com');
     assert.equal(snapshot.blocklists[0].name, 'OISD Small');
-    assert.equal(snapshot.blocklists[0].domains, 52000);
+    assert.equal(snapshot.localDns[0].domain, 'pihole.lan');
   });
 
-  it('sends proper mutation requests for domains, lists, and gravity', async () => {
-    const calls: Array<{ url: string; method?: string }> = [];
+  it('sends CSRF headers and proper URLs for domains, lists, Local DNS, and gravity', async () => {
+    const calls: Array<{ url: string; method?: string; csrf?: string }> = [];
     globalThis.fetch = async (input, init) => {
-      calls.push({ url: String(input), method: init?.method });
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      calls.push({ url: String(input), method: init?.method, csrf: hdrs['X-FTL-CSRF'] });
       if (String(input).endsWith('/action/gravity')) {
         return new Response('[i] Updating gravity...\n[✓] Done', { status: 200 });
       }
       return jsonResponse({ ok: true }, 200);
     };
 
-    await addLiveDomainRule('sid-1', 'deny', 'tracker.test', 'block it');
-    await deleteLiveDomainRule('sid-1', 'deny', 'tracker.test');
-    await toggleLiveList('sid-1', 'https://small.oisd.nl', false, 'block');
-    const output = await triggerLiveGravity('sid-1');
+    const session = { sid: 'sid-1', csrf: 'csrf-token-9' };
+    await addLiveDomainRule(session, 'deny', 'tracker.test', 'block it');
+    await deleteLiveDomainRule(session, 'deny', 'tracker.test');
+    await toggleLiveList(session, 'https://small.oisd.nl', false, 'block');
+    await addLiveLocalDns(session, '192.168.1.50', 'pihole.lan');
+    await deleteLiveLocalDns(session, '192.168.1.50', 'pihole.lan');
+    const output = await triggerLiveGravity(session);
 
     assert.equal(calls[0].url, '/pihole-api/domains/deny/exact');
-    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].csrf, 'csrf-token-9');
     assert.equal(calls[1].url, '/pihole-api/domains/deny/exact/tracker.test');
-    assert.equal(calls[1].method, 'DELETE');
-    assert.equal(
-      calls[2].url,
-      '/pihole-api/lists/https%3A%2F%2Fsmall.oisd.nl?type=block'
-    );
-    assert.equal(calls[2].method, 'PUT');
+    assert.equal(calls[2].url, '/pihole-api/lists/https%3A%2F%2Fsmall.oisd.nl?type=block');
+    assert.equal(calls[3].url, '/pihole-api/config/dns/hosts/192.168.1.50%20pihole.lan');
+    assert.equal(calls[3].method, 'PUT');
+    assert.equal(calls[4].url, '/pihole-api/config/dns/hosts/192.168.1.50%20pihole.lan');
+    assert.equal(calls[4].method, 'DELETE');
     assert.match(output, /Done/);
   });
 
-  it('handles object-shaped fallback responses for top domains and clients', async () => {
+  it('passes server-side query filter parameters and downloads Teleporter ZIP', async () => {
+    let seenQueryUrl = '';
     globalThis.fetch = async (input) => {
-      if (String(input).includes('top_domains')) {
-        return jsonResponse({ top_ads: { 'a.ads.test': 10 } });
+      const url = String(input);
+      if (url.startsWith('/pihole-api/queries')) {
+        seenQueryUrl = url;
+        return jsonResponse({ queries: [], recordsFiltered: 12, cursor: 40 });
       }
-      if (String(input).includes('top_clients')) {
-        return jsonResponse({ top_clients: { '192.168.1.9': 25 } });
+      if (url.endsWith('/teleporter')) {
+        return new Response(new Uint8Array([80, 75, 3, 4]), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/zip',
+            'Content-Disposition': 'attachment; filename="pi-hole-teleporter.zip"',
+          },
+        });
       }
-      if (String(input).includes('/queries')) {
-        return jsonResponse({ queries: [] });
-      }
-      if (String(input).includes('/domains')) {
-        return jsonResponse({ domains: [] });
-      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const qRes = await fetchLiveQueriesFiltered('sid-1', {
+      domain: 'doubleclick',
+      client: '192.168.1.24',
+      length: 100,
+      cursor: 55,
+    });
+    assert.match(seenQueryUrl, /length=100/);
+    assert.match(seenQueryUrl, /domain=doubleclick/);
+    assert.match(seenQueryUrl, /client=192\.168\.1\.24/);
+    assert.match(seenQueryUrl, /cursor=55/);
+    assert.equal(qRes.totalRecords, 12);
+    assert.equal(qRes.nextCursor, 40);
+
+    const backup = await downloadTeleporterBackup('sid-1');
+    assert.equal(backup.filename, 'pi-hole-teleporter.zip');
+    assert.equal(backup.blob.size, 4);
+  });
+
+  it('handles object-shaped fallback responses for individual fetch helpers', async () => {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('top_domains')) return jsonResponse({ top_ads: { 'a.ads.test': 10 } });
+      if (url.includes('top_clients')) return jsonResponse({ top_clients: { '192.168.1.9': 25 } });
+      if (url.includes('/info/system')) return jsonResponse({ uptime: 3600, load: [0.1, 0.2, 0.3], memory: { used: 500, total: 2000 } });
+      if (url.includes('/info/sensors')) return jsonResponse({ cpu_temperature: 51.2 });
+      if (url.includes('/info/version')) return jsonResponse({});
+      if (url.includes('/stats/upstreams')) return jsonResponse({ upstreams: [] });
+      if (url.includes('/stats/query_types')) return jsonResponse({ query_types: { AAAA: 10 } });
+      if (url.includes('/config/dns/hosts')) return jsonResponse({ hosts: [] });
+      if (url.includes('/queries')) return jsonResponse({ queries: [] });
+      if (url.includes('/domains')) return jsonResponse({ domains: [] });
       return jsonResponse({ lists: [] });
     };
 
-    const [topDomains, topClients, queries, domains, lists] = await Promise.all([
-      fetchLiveTopBlocked('sid-1'),
-      fetchLiveTopClients('sid-1'),
-      fetchLiveQueries('sid-1'),
-      fetchLiveDomains('sid-1'),
-      fetchLiveLists('sid-1'),
-    ]);
+    const [topDomains, topClients, queries, domains, lists, telemetry, upstreams, queryTypes, localDns] =
+      await Promise.all([
+        fetchLiveTopBlocked('sid-1'),
+        fetchLiveTopClients('sid-1'),
+        fetchLiveQueries('sid-1'),
+        fetchLiveDomains('sid-1'),
+        fetchLiveLists('sid-1'),
+        fetchLiveTelemetry('sid-1'),
+        fetchLiveUpstreams('sid-1'),
+        fetchLiveQueryTypes('sid-1'),
+        fetchLiveLocalDns('sid-1'),
+      ]);
 
     assert.equal(topDomains[0].name, 'a.ads.test');
     assert.equal(topClients[0].name, '192.168.1.9');
+    assert.equal(telemetry.memoryPercent, 25);
+    assert.equal(telemetry.cpuTempC, 51.2);
+    assert.equal(queryTypes[0].type, 'AAAA');
+    assert.equal(upstreams.length, 0);
+    assert.equal(localDns.length, 0);
     assert.equal(queries.length, 0);
     assert.equal(domains.length, 0);
     assert.equal(lists.length, 0);

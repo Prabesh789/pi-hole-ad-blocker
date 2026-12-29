@@ -3,12 +3,21 @@ import type {
   CustomRule,
   HourlyTrafficPoint,
   LiveDashboardSnapshot,
+  LocalDnsRecord,
+  PiholeSession,
   QueryEntry,
+  QueryFilterParams,
+  QueryLogResult,
+  QueryTypeStat,
   RankedItem,
   SummaryStats,
+  SystemTelemetry,
+  UpstreamStat,
 } from '../types';
 
 const API_BASE = '/pihole-api';
+
+type AuthInput = string | PiholeSession;
 
 export class PiholeAuthError extends Error {
   constructor(message = 'Pi-hole session expired. Please reconnect.') {
@@ -21,6 +30,7 @@ interface PiholeAuthResponse {
   session?: {
     valid: boolean;
     sid?: string;
+    csrf?: string;
     message?: string;
   };
 }
@@ -42,6 +52,74 @@ interface PiholeSummaryResponse {
 interface PiholeBlockingResponse {
   blocking?: 'enabled' | 'disabled' | boolean;
   timer?: number | null;
+}
+
+interface PiholeSystemResponse {
+  system?: {
+    uptime?: number;
+    memory?: {
+      ram?: { '%used'?: number; used?: number; total?: number };
+      used?: number;
+      total?: number;
+    };
+    cpu?: {
+      '%cpu'?: number;
+      load?: { raw?: number[]; percent?: number[] };
+    };
+  };
+  uptime?: number;
+  load?: number[];
+  memory?: {
+    used?: number;
+    total?: number;
+    ram?: { '%used'?: number; used?: number; total?: number };
+  };
+}
+
+interface PiholeSensorsResponse {
+  cpu_temperature?: number;
+  sensors?: {
+    cpu_temp?: number | null;
+    list?: Array<{
+      name?: string;
+      temps?: Array<{ value?: number }>;
+      temperature?: number;
+    }>;
+  } | Array<{ name?: string; temperature?: number }>;
+}
+
+interface PiholeVersionResponse {
+  version?: {
+    core?: { local?: { version?: string } };
+    ftl?: { local?: { version?: string } };
+    web?: { local?: { version?: string } };
+  };
+}
+
+interface PiholeUpstreamsResponse {
+  upstreams?: Array<{
+    ip?: string;
+    name?: string;
+    port?: number;
+    count?: number;
+    queries?: number;
+    statistics?: { response?: number };
+    responsetime?: number;
+  }>;
+}
+
+interface PiholeQueryTypesResponse {
+  types?: Record<string, number>;
+  query_types?: Record<string, number>;
+}
+
+interface PiholeConfigHostsResponse {
+  config?: {
+    dns?: {
+      hosts?: string[];
+    };
+  };
+  hosts?: string[];
 }
 
 interface PiholeHistoryEntry {
@@ -70,6 +148,9 @@ interface PiholeQueryItem {
 
 interface PiholeQueriesResponse {
   queries?: PiholeQueryItem[];
+  recordsTotal?: number;
+  recordsFiltered?: number;
+  cursor?: number | null;
 }
 
 interface PiholeTopDomainsResponse {
@@ -110,11 +191,16 @@ interface PiholeListsResponse {
   lists?: PiholeListItem[];
 }
 
-function authHeaders(sid: string, withJson = false): Record<string, string> {
+function authHeaders(auth: AuthInput, withJson = false): Record<string, string> {
+  const sid = typeof auth === 'string' ? auth : auth.sid;
+  const csrf = typeof auth === 'string' ? undefined : auth.csrf;
   const headers: Record<string, string> = {
     'X-FTL-SID': sid,
     sid,
   };
+  if (csrf) {
+    headers['X-FTL-CSRF'] = csrf;
+  }
   if (withJson) {
     headers['Content-Type'] = 'application/json';
   }
@@ -225,7 +311,20 @@ function deriveListName(address: string, comment?: string | null): string {
   }
 }
 
-export async function authenticatePihole(password: string): Promise<string> {
+export function parseLocalDnsHostEntry(raw: string, index: number): LocalDnsRecord | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split(/\s+/);
+  if (parts.length < 2) return null;
+  const [ip, domain] = parts;
+  return {
+    id: `${ip}-${domain}-${index}`,
+    ip,
+    domain,
+  };
+}
+
+export async function authenticatePiholeSession(password: string): Promise<PiholeSession> {
   const res = await fetch(`${API_BASE}/auth`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -241,22 +340,30 @@ export async function authenticatePihole(password: string): Promise<string> {
     throw new Error(data.session?.message || 'Invalid Pi-hole password');
   }
 
-  return data.session.sid;
+  return {
+    sid: data.session.sid,
+    csrf: data.session.csrf,
+  };
 }
 
-export async function logoutPihole(sid: string): Promise<void> {
+export async function authenticatePihole(password: string): Promise<string> {
+  const session = await authenticatePiholeSession(password);
+  return session.sid;
+}
+
+export async function logoutPihole(auth: AuthInput): Promise<void> {
   try {
     await fetch(`${API_BASE}/auth`, {
       method: 'DELETE',
-      headers: authHeaders(sid),
+      headers: authHeaders(auth),
     });
   } catch {
     // Ignore network errors on logout
   }
 }
 
-export async function fetchLiveSummary(sid: string): Promise<SummaryStats> {
-  const headers = authHeaders(sid);
+export async function fetchLiveSummary(auth: AuthInput): Promise<SummaryStats> {
+  const headers = authHeaders(auth);
   const [summaryRes, blockingRes] = await Promise.all([
     apiFetch('/stats/summary', { headers }),
     apiFetch('/dns/blocking', { headers }),
@@ -284,19 +391,155 @@ export async function fetchLiveSummary(sid: string): Promise<SummaryStats> {
   };
 }
 
-export async function fetchLiveHistory(sid: string): Promise<HourlyTrafficPoint[]> {
-  const res = await apiFetch('/history', { headers: authHeaders(sid) });
+export async function fetchLiveTelemetry(auth: AuthInput): Promise<SystemTelemetry> {
+  const headers = authHeaders(auth);
+  const [sysRes, sensorsRes, versionRes] = await Promise.all([
+    apiFetch('/info/system', { headers }).catch(() => null),
+    apiFetch('/info/sensors', { headers }).catch(() => null),
+    apiFetch('/info/version', { headers }).catch(() => null),
+  ]);
+
+  let uptimeSeconds = 0;
+  let cpuPercent: number | null = null;
+  let memoryPercent: number | null = null;
+  let loadAvg: number[] = [];
+
+  if (sysRes?.ok) {
+    const sys = (await sysRes.json()) as PiholeSystemResponse;
+    uptimeSeconds = sys.system?.uptime ?? sys.uptime ?? 0;
+
+    const rawLoad = sys.system?.cpu?.load?.raw ?? sys.load ?? [];
+    loadAvg = rawLoad.slice(0, 3).map((v) => Number(v.toFixed(2)));
+
+    if (typeof sys.system?.cpu?.['%cpu'] === 'number') {
+      cpuPercent = Number(sys.system.cpu['%cpu'].toFixed(1));
+    } else if (typeof sys.system?.cpu?.load?.percent?.[0] === 'number') {
+      cpuPercent = Number(sys.system.cpu.load.percent[0].toFixed(1));
+    }
+
+    const ram = sys.system?.memory?.ram ?? sys.memory?.ram ?? sys.memory;
+    if (ram && '%used' in ram && typeof ram['%used'] === 'number') {
+      memoryPercent = Number(ram['%used'].toFixed(1));
+    } else if (
+      ram &&
+      typeof ram.used === 'number' &&
+      typeof ram.total === 'number' &&
+      ram.total > 0
+    ) {
+      memoryPercent = Number(((ram.used / ram.total) * 100).toFixed(1));
+    }
+  }
+
+  let cpuTempC: number | null = null;
+  if (sensorsRes?.ok) {
+    const sensors = (await sensorsRes.json()) as PiholeSensorsResponse;
+    if (typeof sensors.cpu_temperature === 'number') {
+      cpuTempC = Number(sensors.cpu_temperature.toFixed(1));
+    } else if (
+      sensors.sensors &&
+      !Array.isArray(sensors.sensors) &&
+      typeof sensors.sensors.cpu_temp === 'number'
+    ) {
+      cpuTempC = Number(sensors.sensors.cpu_temp.toFixed(1));
+    } else if (Array.isArray(sensors.sensors) && typeof sensors.sensors[0]?.temperature === 'number') {
+      cpuTempC = Number(sensors.sensors[0].temperature.toFixed(1));
+    } else if (
+      sensors.sensors &&
+      !Array.isArray(sensors.sensors) &&
+      typeof sensors.sensors.list?.[0]?.temps?.[0]?.value === 'number'
+    ) {
+      cpuTempC = Number(sensors.sensors.list[0].temps[0].value.toFixed(1));
+    }
+  }
+
+  let piholeVersion: string | undefined;
+  let ftlVersion: string | undefined;
+  let webVersion: string | undefined;
+
+  if (versionRes?.ok) {
+    const ver = (await versionRes.json()) as PiholeVersionResponse;
+    piholeVersion = ver.version?.core?.local?.version;
+    ftlVersion = ver.version?.ftl?.local?.version;
+    webVersion = ver.version?.web?.local?.version;
+  }
+
+  return {
+    uptimeSeconds,
+    cpuPercent,
+    memoryPercent,
+    cpuTempC,
+    loadAvg,
+    piholeVersion,
+    ftlVersion,
+    webVersion,
+  };
+}
+
+export async function fetchLiveUpstreams(auth: AuthInput): Promise<UpstreamStat[]> {
+  const res = await apiFetch('/stats/upstreams', { headers: authHeaders(auth) });
+  if (!res.ok) return [];
+  const data = (await res.json()) as PiholeUpstreamsResponse;
+  const rows = data.upstreams ?? [];
+  const total = rows.reduce((sum, item) => sum + (item.count ?? item.queries ?? 0), 0);
+
+  return rows
+    .map((item, idx) => {
+      const count = item.count ?? item.queries ?? 0;
+      const rawResponse = item.statistics?.response ?? item.responsetime;
+      const responseMs =
+        typeof rawResponse === 'number' && Number.isFinite(rawResponse)
+          ? Number((rawResponse < 2 ? rawResponse * 1000 : rawResponse).toFixed(1))
+          : null;
+      const ipWithPort =
+        item.ip && item.port && item.port > 0 && !item.ip.includes('#')
+          ? `${item.ip}#${item.port}`
+          : item.ip || 'local';
+
+      return {
+        id: `${ipWithPort}-${idx}`,
+        name: item.name?.trim() || ipWithPort,
+        ip: ipWithPort,
+        count,
+        percent: total > 0 ? Number(((count / total) * 100).toFixed(1)) : 0,
+        responseMs,
+      };
+    })
+    .filter((item) => item.count > 0)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 6);
+}
+
+export async function fetchLiveQueryTypes(auth: AuthInput): Promise<QueryTypeStat[]> {
+  const res = await apiFetch('/stats/query_types', { headers: authHeaders(auth) });
+  if (!res.ok) return [];
+  const data = (await res.json()) as PiholeQueryTypesResponse;
+  const raw = data.types ?? data.query_types ?? {};
+  const entries = Object.entries(raw).filter(([, count]) => count > 0);
+  const total = entries.reduce((sum, [, count]) => sum + count, 0);
+
+  return entries
+    .map(([type, count]) => ({
+      type,
+      count,
+      percent: total > 0 ? Number(((count / total) * 100).toFixed(1)) : 0,
+    }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 6);
+}
+
+export async function fetchLiveHistory(auth: AuthInput): Promise<HourlyTrafficPoint[]> {
+  const res = await apiFetch('/history', { headers: authHeaders(auth) });
   if (!res.ok) return [];
   const data = (await res.json()) as PiholeHistoryResponse;
   return aggregateHistoryInto2HourBuckets(data.history ?? []);
 }
 
 export async function fetchLiveTopBlocked(
-  sid: string,
+  auth: AuthInput,
   count = 5
 ): Promise<RankedItem[]> {
   const res = await apiFetch(`/stats/top_domains?blocked=true&count=${count}`, {
-    headers: authHeaders(sid),
+    headers: authHeaders(auth),
   });
   if (!res.ok) return [];
   const data = (await res.json()) as PiholeTopDomainsResponse;
@@ -315,11 +558,11 @@ export async function fetchLiveTopBlocked(
 }
 
 export async function fetchLiveTopClients(
-  sid: string,
+  auth: AuthInput,
   count = 5
 ): Promise<RankedItem[]> {
   const res = await apiFetch(`/stats/top_clients?count=${count}`, {
-    headers: authHeaders(sid),
+    headers: authHeaders(auth),
   });
   if (!res.ok) return [];
   const data = (await res.json()) as PiholeTopClientsResponse;
@@ -338,52 +581,79 @@ export async function fetchLiveTopClients(
     .map(([name, itemCount]) => ({ name, count: itemCount }));
 }
 
-export async function fetchLiveQueries(
-  sid: string,
-  length = 50
-): Promise<QueryEntry[]> {
-  const res = await apiFetch(`/queries?length=${length}`, {
-    headers: authHeaders(sid),
-  });
-  if (!res.ok) return [];
-  const data = (await res.json()) as PiholeQueriesResponse;
+function mapQueryItem(q: PiholeQueryItem, idx: number): QueryEntry {
+  let clientLabel = 'Unknown';
+  let clientIp: string | undefined;
+  if (typeof q.client === 'string') {
+    clientLabel = q.client;
+    clientIp = q.client;
+  } else if (q.client) {
+    clientIp = q.client.ip;
+    clientLabel =
+      q.client.name && q.client.ip
+        ? `${q.client.name} (${q.client.ip})`
+        : q.client.name || q.client.ip || 'Unknown';
+  }
 
-  return (data.queries ?? []).map((q, idx) => {
-    let clientLabel = 'Unknown';
-    if (typeof q.client === 'string') {
-      clientLabel = q.client;
-    } else if (q.client) {
-      clientLabel =
-        q.client.name && q.client.ip
-          ? `${q.client.name} (${q.client.ip})`
-          : q.client.name || q.client.ip || 'Unknown';
-    }
+  const rawReply =
+    typeof q.reply === 'object' && q.reply !== null
+      ? q.reply.time
+      : typeof q.reply === 'number'
+        ? q.reply
+        : q.reply_time;
+  const replyMs =
+    typeof rawReply === 'number' && Number.isFinite(rawReply)
+      ? Number((rawReply < 1 ? rawReply * 1000 : rawReply).toFixed(1))
+      : 0;
 
-    const rawReply =
-      typeof q.reply === 'object' && q.reply !== null
-        ? q.reply.time
-        : typeof q.reply === 'number'
-          ? q.reply
-          : q.reply_time;
-    const replyMs =
-      typeof rawReply === 'number' && Number.isFinite(rawReply)
-        ? Number((rawReply < 1 ? rawReply * 1000 : rawReply).toFixed(1))
-        : 0;
-
-    return {
-      id: String(q.id ?? `${q.time ?? q.timestamp ?? idx}-${q.domain ?? idx}`),
-      timestamp: formatUnixTime(q.time ?? q.timestamp),
-      domain: q.domain || '(unknown)',
-      client: clientLabel,
-      type: q.type || 'A',
-      status: normalizeQueryStatus(q.status),
-      replyMs,
-    };
-  });
+  return {
+    id: String(q.id ?? `${q.time ?? q.timestamp ?? idx}-${q.domain ?? idx}`),
+    timestamp: formatUnixTime(q.time ?? q.timestamp),
+    domain: q.domain || '(unknown)',
+    client: clientLabel,
+    clientIp,
+    type: q.type || 'A',
+    status: normalizeQueryStatus(q.status),
+    replyMs,
+  };
 }
 
-export async function fetchLiveDomains(sid: string): Promise<CustomRule[]> {
-  const res = await apiFetch('/domains', { headers: authHeaders(sid) });
+export async function fetchLiveQueriesFiltered(
+  auth: AuthInput,
+  params: QueryFilterParams = {}
+): Promise<QueryLogResult> {
+  const qs = new URLSearchParams();
+  qs.set('length', String(params.length ?? 50));
+  if (params.domain?.trim()) qs.set('domain', params.domain.trim());
+  if (params.client?.trim()) qs.set('client', params.client.trim());
+  if (typeof params.cursor === 'number') qs.set('cursor', String(params.cursor));
+
+  const res = await apiFetch(`/queries?${qs.toString()}`, {
+    headers: authHeaders(auth),
+  });
+  if (!res.ok) {
+    return { queries: [], totalRecords: 0, nextCursor: null };
+  }
+
+  const data = (await res.json()) as PiholeQueriesResponse;
+  const mapped = (data.queries ?? []).map(mapQueryItem);
+  return {
+    queries: mapped,
+    totalRecords: data.recordsFiltered ?? data.recordsTotal ?? mapped.length,
+    nextCursor: typeof data.cursor === 'number' ? data.cursor : null,
+  };
+}
+
+export async function fetchLiveQueries(
+  auth: AuthInput,
+  length = 50
+): Promise<QueryEntry[]> {
+  const result = await fetchLiveQueriesFiltered(auth, { length });
+  return result.queries;
+}
+
+export async function fetchLiveDomains(auth: AuthInput): Promise<CustomRule[]> {
+  const res = await apiFetch('/domains', { headers: authHeaders(auth) });
   if (!res.ok) return [];
   const data = (await res.json()) as PiholeDomainsResponse;
 
@@ -398,14 +668,14 @@ export async function fetchLiveDomains(sid: string): Promise<CustomRule[]> {
 }
 
 export async function addLiveDomainRule(
-  sid: string,
+  auth: AuthInput,
   type: 'allow' | 'deny',
   domain: string,
   comment?: string
 ): Promise<void> {
   const res = await apiFetch(`/domains/${type}/exact`, {
     method: 'POST',
-    headers: authHeaders(sid, true),
+    headers: authHeaders(auth, true),
     body: JSON.stringify({
       domain,
       comment: comment?.trim() || undefined,
@@ -420,7 +690,7 @@ export async function addLiveDomainRule(
 }
 
 export async function deleteLiveDomainRule(
-  sid: string,
+  auth: AuthInput,
   type: 'allow' | 'deny',
   domain: string,
   kind: 'exact' | 'regex' = 'exact'
@@ -428,7 +698,7 @@ export async function deleteLiveDomainRule(
   const encoded = encodeURIComponent(domain);
   const res = await apiFetch(`/domains/${type}/${kind}/${encoded}`, {
     method: 'DELETE',
-    headers: authHeaders(sid),
+    headers: authHeaders(auth),
   });
 
   if (!res.ok) {
@@ -436,8 +706,8 @@ export async function deleteLiveDomainRule(
   }
 }
 
-export async function fetchLiveLists(sid: string): Promise<BlocklistEntry[]> {
-  const res = await apiFetch('/lists', { headers: authHeaders(sid) });
+export async function fetchLiveLists(auth: AuthInput): Promise<BlocklistEntry[]> {
+  const res = await apiFetch('/lists', { headers: authHeaders(auth) });
   if (!res.ok) return [];
   const data = (await res.json()) as PiholeListsResponse;
 
@@ -454,14 +724,14 @@ export async function fetchLiveLists(sid: string): Promise<BlocklistEntry[]> {
 }
 
 export async function addLiveList(
-  sid: string,
+  auth: AuthInput,
   address: string,
   comment?: string,
   type: 'block' | 'allow' = 'block'
 ): Promise<void> {
   const res = await apiFetch('/lists', {
     method: 'POST',
-    headers: authHeaders(sid, true),
+    headers: authHeaders(auth, true),
     body: JSON.stringify({
       address,
       type,
@@ -477,7 +747,7 @@ export async function addLiveList(
 }
 
 export async function toggleLiveList(
-  sid: string,
+  auth: AuthInput,
   address: string,
   enabled: boolean,
   type: 'block' | 'allow' = 'block'
@@ -485,7 +755,7 @@ export async function toggleLiveList(
   const encoded = encodeURIComponent(address);
   const res = await apiFetch(`/lists/${encoded}?type=${type}`, {
     method: 'PUT',
-    headers: authHeaders(sid, true),
+    headers: authHeaders(auth, true),
     body: JSON.stringify({
       enabled,
       type,
@@ -498,10 +768,10 @@ export async function toggleLiveList(
   }
 }
 
-export async function triggerLiveGravity(sid: string): Promise<string> {
+export async function triggerLiveGravity(auth: AuthInput): Promise<string> {
   const res = await apiFetch('/action/gravity', {
     method: 'POST',
-    headers: authHeaders(sid),
+    headers: authHeaders(auth),
   });
 
   if (!res.ok) {
@@ -511,14 +781,77 @@ export async function triggerLiveGravity(sid: string): Promise<string> {
   return await res.text();
 }
 
+export async function fetchLiveLocalDns(auth: AuthInput): Promise<LocalDnsRecord[]> {
+  const res = await apiFetch('/config/dns/hosts', { headers: authHeaders(auth) });
+  if (!res.ok) return [];
+  const data = (await res.json()) as PiholeConfigHostsResponse;
+  const entries = data.config?.dns?.hosts ?? data.hosts ?? [];
+  return entries
+    .map((entry, idx) => parseLocalDnsHostEntry(entry, idx))
+    .filter((item): item is LocalDnsRecord => item !== null);
+}
+
+export async function addLiveLocalDns(
+  auth: AuthInput,
+  ip: string,
+  domain: string
+): Promise<void> {
+  const encoded = encodeURIComponent(`${ip.trim()} ${domain.trim().toLowerCase()}`);
+  const res = await apiFetch(`/config/dns/hosts/${encoded}`, {
+    method: 'PUT',
+    headers: authHeaders(auth),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Failed to add Local DNS record ${domain} (HTTP ${res.status})`);
+  }
+}
+
+export async function deleteLiveLocalDns(
+  auth: AuthInput,
+  ip: string,
+  domain: string
+): Promise<void> {
+  const encoded = encodeURIComponent(`${ip.trim()} ${domain.trim().toLowerCase()}`);
+  const res = await apiFetch(`/config/dns/hosts/${encoded}`, {
+    method: 'DELETE',
+    headers: authHeaders(auth),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Failed to delete Local DNS record ${domain} (HTTP ${res.status})`);
+  }
+}
+
+export async function downloadTeleporterBackup(
+  auth: AuthInput
+): Promise<{ blob: Blob; filename: string }> {
+  const res = await apiFetch('/teleporter', {
+    method: 'GET',
+    headers: authHeaders(auth),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Teleporter backup failed (HTTP ${res.status})`);
+  }
+
+  const disposition = res.headers.get('content-disposition') ?? '';
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  const stamp = new Date().toISOString().slice(0, 10);
+  const filename = match?.[1] || `pihole-teleporter-${stamp}.zip`;
+  const blob = await res.blob();
+
+  return { blob, filename };
+}
+
 export async function setLiveBlocking(
-  sid: string,
+  auth: AuthInput,
   enabled: boolean,
   timerSeconds: number | null = null
 ): Promise<void> {
   const res = await apiFetch('/dns/blocking', {
     method: 'POST',
-    headers: authHeaders(sid, true),
+    headers: authHeaders(auth, true),
     body: JSON.stringify({
       blocking: enabled,
       timer: enabled ? null : timerSeconds,
@@ -531,26 +864,48 @@ export async function setLiveBlocking(
 }
 
 export async function fetchLiveSnapshot(
-  sid: string
+  auth: AuthInput,
+  queryParams: QueryFilterParams = {}
 ): Promise<LiveDashboardSnapshot> {
-  const [stats, history, topBlocked, topClients, queries, rules, blocklists] =
-    await Promise.all([
-      fetchLiveSummary(sid),
-      fetchLiveHistory(sid),
-      fetchLiveTopBlocked(sid, 5),
-      fetchLiveTopClients(sid, 5),
-      fetchLiveQueries(sid, 50),
-      fetchLiveDomains(sid),
-      fetchLiveLists(sid),
-    ]);
-
-  return {
+  const [
     stats,
+    telemetry,
+    upstreams,
+    queryTypes,
     history,
     topBlocked,
     topClients,
-    queries,
+    queryResult,
     rules,
     blocklists,
+    localDns,
+  ] = await Promise.all([
+    fetchLiveSummary(auth),
+    fetchLiveTelemetry(auth),
+    fetchLiveUpstreams(auth),
+    fetchLiveQueryTypes(auth),
+    fetchLiveHistory(auth),
+    fetchLiveTopBlocked(auth, 5),
+    fetchLiveTopClients(auth, 5),
+    fetchLiveQueriesFiltered(auth, queryParams),
+    fetchLiveDomains(auth),
+    fetchLiveLists(auth),
+    fetchLiveLocalDns(auth),
+  ]);
+
+  return {
+    stats,
+    telemetry,
+    upstreams,
+    queryTypes,
+    history,
+    topBlocked,
+    topClients,
+    queries: queryResult.queries,
+    totalQueriesAvailable: queryResult.totalRecords,
+    nextQueryCursor: queryResult.nextCursor,
+    rules,
+    blocklists,
+    localDns,
   };
 }

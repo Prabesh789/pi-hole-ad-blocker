@@ -1,20 +1,26 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  Archive,
+  ArrowUpRight,
   Ban,
   Check,
   CheckCircle2,
   ClipboardCheck,
   Copy,
+  Cpu,
   DownloadCloud,
   ExternalLink,
   Globe,
+  HardDrive,
   Layers,
   ListFilter,
   LogOut,
+  Network,
   PauseCircle,
   PlayCircle,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Server,
@@ -22,6 +28,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Thermometer,
   Trash2,
   Users,
   Wifi,
@@ -30,9 +37,13 @@ import {
 import {
   HOURLY_TRAFFIC,
   INITIAL_BLOCKLISTS,
+  INITIAL_LOCAL_DNS,
   INITIAL_QUERIES,
+  INITIAL_QUERY_TYPES,
   INITIAL_RULES,
   INITIAL_STATS,
+  INITIAL_TELEMETRY,
+  INITIAL_UPSTREAMS,
   SETUP_STEPS,
   TOP_BLOCKED_DOMAINS,
   TOP_CLIENTS,
@@ -41,8 +52,12 @@ import {
   PiholeAuthError,
   addLiveDomainRule,
   addLiveList,
-  authenticatePihole,
+  addLiveLocalDns,
+  authenticatePiholeSession,
   deleteLiveDomainRule,
+  deleteLiveLocalDns,
+  downloadTeleporterBackup,
+  fetchLiveQueriesFiltered,
   fetchLiveSnapshot,
   logoutPihole,
   setLiveBlocking,
@@ -53,14 +68,19 @@ import type {
   BlocklistEntry,
   CustomRule,
   HourlyTrafficPoint,
+  LocalDnsRecord,
+  PiholeSession,
   QueryEntry,
+  QueryTypeStat,
   RankedItem,
   SummaryStats,
+  SystemTelemetry,
   TabId,
+  UpstreamStat,
 } from './types';
 
 const CHECKLIST_STORAGE_KEY = 'pihole-pi4-setup-checklist-v1';
-const SID_STORAGE_KEY = 'pihole-v6-session-sid';
+const SESSION_STORAGE_KEY = 'pihole-v6-session-v2';
 
 function formatCountdown(seconds: number | null): string {
   if (seconds === null || seconds <= 0) return '';
@@ -69,20 +89,48 @@ function formatCountdown(seconds: number | null): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+function formatUptime(seconds: number): string {
+  if (!seconds || seconds <= 0) return '—';
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m`;
+}
+
+function loadSavedSession(): PiholeSession | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PiholeSession;
+    return parsed?.sid ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('overview');
   const [stats, setStats] = useState<SummaryStats>(INITIAL_STATS);
+  const [telemetry, setTelemetry] = useState<SystemTelemetry>(INITIAL_TELEMETRY);
+  const [upstreams, setUpstreams] = useState<UpstreamStat[]>(INITIAL_UPSTREAMS);
+  const [queryTypes, setQueryTypes] = useState<QueryTypeStat[]>(INITIAL_QUERY_TYPES);
   const [history, setHistory] = useState<HourlyTrafficPoint[]>(HOURLY_TRAFFIC);
   const [topBlocked, setTopBlocked] = useState<RankedItem[]>(TOP_BLOCKED_DOMAINS);
   const [topClients, setTopClients] = useState<RankedItem[]>(TOP_CLIENTS);
   const [queries, setQueries] = useState<QueryEntry[]>(INITIAL_QUERIES);
+  const [totalQueriesAvailable, setTotalQueriesAvailable] = useState<number>(INITIAL_QUERIES.length);
+  const [nextQueryCursor, setNextQueryCursor] = useState<number | null>(null);
   const [blocklists, setBlocklists] = useState<BlocklistEntry[]>(INITIAL_BLOCKLISTS);
   const [rules, setRules] = useState<CustomRule[]>(INITIAL_RULES);
+  const [localDns, setLocalDns] = useState<LocalDnsRecord[]>(INITIAL_LOCAL_DNS);
 
   // Live API connection state
   const [mode, setMode] = useState<'demo' | 'live'>('demo');
-  const [sid, setSid] = useState<string | null>(null);
+  const [session, setSession] = useState<PiholeSession | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [liveTail, setLiveTail] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
@@ -90,16 +138,22 @@ export default function App() {
   const [connectError, setConnectError] = useState<string | null>(null);
   const [isConnecting, setIsConnecting] = useState(false);
 
-  // Query log filters
+  // Query log filters & server-side search
   const [searchTerm, setSearchTerm] = useState('');
+  const [clientFilter, setClientFilter] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'blocked' | 'allowed'>('all');
+  const [queryLimit, setQueryLimit] = useState<number>(50);
+  const [isLoadingQueries, setIsLoadingQueries] = useState(false);
 
-  // Quick rule & blocklist inputs
+  // Quick rule, blocklist & Local DNS inputs
   const [quickDomain, setQuickDomain] = useState('');
   const [quickNote, setQuickNote] = useState('');
   const [newListUrl, setNewListUrl] = useState('');
   const [newListComment, setNewListComment] = useState('');
+  const [newDnsIp, setNewDnsIp] = useState('');
+  const [newDnsDomain, setNewDnsDomain] = useState('');
   const [isUpdatingGravity, setIsUpdatingGravity] = useState(false);
+  const [isDownloadingBackup, setIsDownloadingBackup] = useState(false);
   const [gravityOutput, setGravityOutput] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -126,17 +180,24 @@ export default function App() {
 
   const resetToDemoData = useCallback(() => {
     setMode('demo');
-    setSid(null);
+    setSession(null);
+    setLiveTail(false);
     setLastSyncedAt(null);
     setStats(INITIAL_STATS);
+    setTelemetry(INITIAL_TELEMETRY);
+    setUpstreams(INITIAL_UPSTREAMS);
+    setQueryTypes(INITIAL_QUERY_TYPES);
     setHistory(HOURLY_TRAFFIC);
     setTopBlocked(TOP_BLOCKED_DOMAINS);
     setTopClients(TOP_CLIENTS);
     setQueries(INITIAL_QUERIES);
+    setTotalQueriesAvailable(INITIAL_QUERIES.length);
+    setNextQueryCursor(null);
     setBlocklists(INITIAL_BLOCKLISTS);
     setRules(INITIAL_RULES);
+    setLocalDns(INITIAL_LOCAL_DNS);
     try {
-      sessionStorage.removeItem(SID_STORAGE_KEY);
+      sessionStorage.removeItem(SESSION_STORAGE_KEY);
     } catch {
       // Ignore storage errors
     }
@@ -156,39 +217,94 @@ export default function App() {
     [resetToDemoData, showToast]
   );
 
-  const syncLiveSnapshot = useCallback(async (sessionId: string) => {
-    const snapshot = await fetchLiveSnapshot(sessionId);
-    setStats(snapshot.stats);
-    setHistory(snapshot.history);
-    setTopBlocked(snapshot.topBlocked);
-    setTopClients(snapshot.topClients);
-    setQueries(snapshot.queries);
-    setRules(snapshot.rules);
-    setBlocklists(snapshot.blocklists);
-    setLastSyncedAt(new Date().toTimeString().slice(0, 8));
-  }, []);
+  const syncLiveSnapshot = useCallback(
+    async (
+      activeSession: PiholeSession,
+      overrides?: { domain?: string; client?: string | null; length?: number }
+    ) => {
+      const domainArg = overrides?.domain !== undefined ? overrides.domain : searchTerm;
+      const clientArg = overrides?.client !== undefined ? overrides.client : clientFilter;
+      const lengthArg = overrides?.length ?? queryLimit;
 
-  // Restore saved session on load if still valid
+      const snapshot = await fetchLiveSnapshot(activeSession, {
+        domain: domainArg || undefined,
+        client: clientArg || undefined,
+        length: lengthArg,
+      });
+
+      setStats(snapshot.stats);
+      setTelemetry(snapshot.telemetry);
+      setUpstreams(snapshot.upstreams);
+      setQueryTypes(snapshot.queryTypes);
+      setHistory(snapshot.history);
+      setTopBlocked(snapshot.topBlocked);
+      setTopClients(snapshot.topClients);
+      setQueries(snapshot.queries);
+      setTotalQueriesAvailable(snapshot.totalQueriesAvailable);
+      setNextQueryCursor(snapshot.nextQueryCursor);
+      setRules(snapshot.rules);
+      setBlocklists(snapshot.blocklists);
+      setLocalDns(snapshot.localDns);
+      setLastSyncedAt(new Date().toTimeString().slice(0, 8));
+    },
+    [searchTerm, clientFilter, queryLimit]
+  );
+
+  const runLiveQuerySearch = useCallback(
+    async (
+      activeSession: PiholeSession,
+      opts: { domain?: string; client?: string | null; length?: number; cursor?: number; append?: boolean } = {}
+    ) => {
+      setIsLoadingQueries(true);
+      try {
+        const result = await fetchLiveQueriesFiltered(activeSession, {
+          domain: (opts.domain !== undefined ? opts.domain : searchTerm) || undefined,
+          client: (opts.client !== undefined ? opts.client : clientFilter) || undefined,
+          length: opts.length ?? queryLimit,
+          cursor: opts.cursor,
+        });
+        setQueries((prev) => (opts.append ? [...prev, ...result.queries] : result.queries));
+        setTotalQueriesAvailable(result.totalRecords);
+        setNextQueryCursor(result.nextCursor);
+        setLastSyncedAt(new Date().toTimeString().slice(0, 8));
+      } catch (err) {
+        handleApiError(err, 'Could not fetch live query log');
+      } finally {
+        setIsLoadingQueries(false);
+      }
+    },
+    [searchTerm, clientFilter, queryLimit, handleApiError]
+  );
+
+  // Restore saved session on mount if still valid
   useEffect(() => {
-    let savedSid: string | null = null;
-    try {
-      savedSid = sessionStorage.getItem(SID_STORAGE_KEY);
-    } catch {
-      savedSid = null;
-    }
-    if (!savedSid) return;
+    const saved = loadSavedSession();
+    if (!saved) return;
 
     let cancelled = false;
-    syncLiveSnapshot(savedSid)
-      .then(() => {
-        if (!cancelled) {
-          setSid(savedSid);
-          setMode('live');
-        }
+    fetchLiveSnapshot(saved, { length: 50 })
+      .then((snapshot) => {
+        if (cancelled) return;
+        setSession(saved);
+        setMode('live');
+        setStats(snapshot.stats);
+        setTelemetry(snapshot.telemetry);
+        setUpstreams(snapshot.upstreams);
+        setQueryTypes(snapshot.queryTypes);
+        setHistory(snapshot.history);
+        setTopBlocked(snapshot.topBlocked);
+        setTopClients(snapshot.topClients);
+        setQueries(snapshot.queries);
+        setTotalQueriesAvailable(snapshot.totalQueriesAvailable);
+        setNextQueryCursor(snapshot.nextQueryCursor);
+        setRules(snapshot.rules);
+        setBlocklists(snapshot.blocklists);
+        setLocalDns(snapshot.localDns);
+        setLastSyncedAt(new Date().toTimeString().slice(0, 8));
       })
       .catch(() => {
         try {
-          sessionStorage.removeItem(SID_STORAGE_KEY);
+          sessionStorage.removeItem(SESSION_STORAGE_KEY);
         } catch {
           // Ignore storage errors
         }
@@ -197,20 +313,29 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [syncLiveSnapshot]);
+  }, []);
 
-  // Auto-refresh in live mode every 15s
+  // Auto-refresh full snapshot in live mode every 15s
   useEffect(() => {
-    if (mode !== 'live' || !sid || !autoRefresh) return;
+    if (mode !== 'live' || !session || !autoRefresh) return;
     const interval = window.setInterval(() => {
-      syncLiveSnapshot(sid).catch((err) => {
+      syncLiveSnapshot(session).catch((err) => {
         if (err instanceof PiholeAuthError) {
           handleApiError(err, 'Session expired');
         }
       });
     }, 15000);
     return () => window.clearInterval(interval);
-  }, [mode, sid, autoRefresh, syncLiveSnapshot, handleApiError]);
+  }, [mode, session, autoRefresh, syncLiveSnapshot, handleApiError]);
+
+  // Live Tail: rapid 3s query-log refresh when enabled on Query Log tab
+  useEffect(() => {
+    if (mode !== 'live' || !session || !liveTail || activeTab !== 'queries') return;
+    const interval = window.setInterval(() => {
+      runLiveQuerySearch(session);
+    }, 3000);
+    return () => window.clearInterval(interval);
+  }, [mode, session, liveTail, activeTab, runLiveQuerySearch]);
 
   useEffect(() => {
     try {
@@ -243,15 +368,20 @@ export default function App() {
   const filteredQueries = useMemo(() => {
     return queries.filter((q) => {
       const matchesSearch =
+        !searchTerm.trim() ||
         q.domain.toLowerCase().includes(searchTerm.toLowerCase()) ||
         q.client.toLowerCase().includes(searchTerm.toLowerCase());
+      const matchesClient =
+        !clientFilter ||
+        q.client.toLowerCase().includes(clientFilter.toLowerCase()) ||
+        (q.clientIp && q.clientIp === clientFilter);
       const matchesStatus =
         statusFilter === 'all' ||
         (statusFilter === 'blocked' && q.status === 'blocked') ||
         (statusFilter === 'allowed' && q.status !== 'blocked');
-      return matchesSearch && matchesStatus;
+      return matchesSearch && matchesClient && matchesStatus;
     });
-  }, [queries, searchTerm, statusFilter]);
+  }, [queries, searchTerm, clientFilter, statusFilter]);
 
   const maxTraffic = useMemo(() => {
     return Math.max(...history.map((p) => p.allowed + p.blocked), 1);
@@ -269,11 +399,28 @@ export default function App() {
     );
   }, [mode, blocklists]);
 
+  const handleDrillDownClient = (clientItem: RankedItem) => {
+    const targetClient = clientItem.sublabel || clientItem.name;
+    setClientFilter(targetClient);
+    setActiveTab('queries');
+    if (mode === 'live' && session) {
+      runLiveQuerySearch(session, { client: targetClient });
+    }
+    showToast(`Filtered Query Log to ${clientItem.name}`);
+  };
+
+  const handleClearClientFilter = () => {
+    setClientFilter(null);
+    if (mode === 'live' && session) {
+      runLiveQuerySearch(session, { client: null });
+    }
+  };
+
   const handleToggleBlocking = async (enable: boolean, durationSeconds: number | null = null) => {
-    if (mode === 'live' && sid) {
+    if (mode === 'live' && session) {
       try {
-        await setLiveBlocking(sid, enable, durationSeconds);
-        await syncLiveSnapshot(sid);
+        await setLiveBlocking(session, enable, durationSeconds);
+        await syncLiveSnapshot(session);
         showToast(
           enable
             ? 'Pi-hole DNS blocking resumed'
@@ -302,12 +449,12 @@ export default function App() {
     setConnectError(null);
     setIsConnecting(true);
     try {
-      const sessionId = await authenticatePihole(apiPassword);
-      await syncLiveSnapshot(sessionId);
-      setSid(sessionId);
+      const nextSession = await authenticatePiholeSession(apiPassword);
+      await syncLiveSnapshot(nextSession);
+      setSession(nextSession);
       setMode('live');
       try {
-        sessionStorage.setItem(SID_STORAGE_KEY, sessionId);
+        sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(nextSession));
       } catch {
         // Ignore storage errors
       }
@@ -326,19 +473,19 @@ export default function App() {
   };
 
   const handleDisconnectLive = async () => {
-    if (sid) {
-      await logoutPihole(sid);
+    if (session) {
+      await logoutPihole(session);
     }
     resetToDemoData();
     showToast('Disconnected — switched to Skeleton Preview Mode');
   };
 
   const handleRefreshStats = async () => {
-    if (mode === 'live' && sid) {
+    if (mode === 'live' && session) {
       setIsRefreshing(true);
       try {
-        await syncLiveSnapshot(sid);
-        showToast('Live metrics, queries & lists refreshed');
+        await syncLiveSnapshot(session);
+        showToast('Live metrics, telemetry, queries & lists refreshed');
       } catch (err) {
         handleApiError(err, 'Refresh failed — check Pi-hole container');
       } finally {
@@ -369,10 +516,10 @@ export default function App() {
     const note =
       quickNote.trim() || (type === 'allow' ? 'Added to allowlist' : 'Added to denylist');
 
-    if (mode === 'live' && sid) {
+    if (mode === 'live' && session) {
       try {
-        await addLiveDomainRule(sid, type, clean, note);
-        await syncLiveSnapshot(sid);
+        await addLiveDomainRule(session, type, clean, note);
+        await syncLiveSnapshot(session);
         setQuickDomain('');
         setQuickNote('');
         showToast(`${type === 'allow' ? 'Allowlisted' : 'Blocked'} ${clean} on Pi-hole`);
@@ -397,10 +544,10 @@ export default function App() {
   };
 
   const handleDeleteRule = async (rule: CustomRule) => {
-    if (mode === 'live' && sid) {
+    if (mode === 'live' && session) {
       try {
-        await deleteLiveDomainRule(sid, rule.type, rule.domain, rule.kind ?? 'exact');
-        await syncLiveSnapshot(sid);
+        await deleteLiveDomainRule(session, rule.type, rule.domain, rule.kind ?? 'exact');
+        await syncLiveSnapshot(session);
         showToast(`Removed ${rule.domain} from Pi-hole`);
       } catch (err) {
         handleApiError(err, `Failed to remove ${rule.domain}`);
@@ -413,15 +560,15 @@ export default function App() {
   };
 
   const handleQueryAction = async (query: QueryEntry, action: 'allow' | 'deny') => {
-    if (mode === 'live' && sid) {
+    if (mode === 'live' && session) {
       try {
         await addLiveDomainRule(
-          sid,
+          session,
           action,
           query.domain,
           `Added from Query Log (${query.client})`
         );
-        await syncLiveSnapshot(sid);
+        await syncLiveSnapshot(session);
         showToast(`${action === 'allow' ? 'Allowed' : 'Blocked'} ${query.domain} on Pi-hole`);
       } catch (err) {
         handleApiError(err, `Failed to ${action} ${query.domain}`);
@@ -456,10 +603,10 @@ export default function App() {
   const handleToggleBlocklist = async (list: BlocklistEntry) => {
     const nextEnabled = !list.enabled;
 
-    if (mode === 'live' && sid) {
+    if (mode === 'live' && session) {
       try {
-        await toggleLiveList(sid, list.url, nextEnabled, list.listType ?? 'block');
-        await syncLiveSnapshot(sid);
+        await toggleLiveList(session, list.url, nextEnabled, list.listType ?? 'block');
+        await syncLiveSnapshot(session);
         showToast(
           `${nextEnabled ? 'Enabled' : 'Disabled'} ${list.name} — run Gravity Update to apply`
         );
@@ -481,10 +628,10 @@ export default function App() {
     const cleanUrl = urlToAdd.trim();
     if (!cleanUrl) return;
 
-    if (mode === 'live' && sid) {
+    if (mode === 'live' && session) {
       try {
-        await addLiveList(sid, cleanUrl, commentToAdd);
-        await syncLiveSnapshot(sid);
+        await addLiveList(session, cleanUrl, commentToAdd);
+        await syncLiveSnapshot(session);
         setNewListUrl('');
         setNewListComment('');
         showToast('Blocklist added — run Gravity Update to download domains');
@@ -512,7 +659,7 @@ export default function App() {
   };
 
   const handleRunGravity = async () => {
-    if (mode !== 'live' || !sid) {
+    if (mode !== 'live' || !session) {
       showToast('Simulated Gravity refresh (Demo Mode) — connect live API to update Pi-hole');
       return;
     }
@@ -520,15 +667,84 @@ export default function App() {
     setIsUpdatingGravity(true);
     setGravityOutput(null);
     try {
-      const output = await triggerLiveGravity(sid);
+      const output = await triggerLiveGravity(session);
       const trimmed = output.trim().split('\n').slice(-18).join('\n');
       setGravityOutput(trimmed || 'Gravity update completed.');
-      await syncLiveSnapshot(sid);
+      await syncLiveSnapshot(session);
       showToast('Pi-hole Gravity update complete');
     } catch (err) {
       handleApiError(err, 'Gravity update failed');
     } finally {
       setIsUpdatingGravity(false);
+    }
+  };
+
+  const handleAddLocalDns = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanIp = newDnsIp.trim();
+    const cleanDomain = newDnsDomain.trim().toLowerCase();
+    if (!cleanIp || !cleanDomain) return;
+
+    if (mode === 'live' && session) {
+      try {
+        await addLiveLocalDns(session, cleanIp, cleanDomain);
+        await syncLiveSnapshot(session);
+        setNewDnsIp('');
+        setNewDnsDomain('');
+        showToast(`Added Local DNS record ${cleanDomain} → ${cleanIp}`);
+      } catch (err) {
+        handleApiError(err, 'Failed to add Local DNS record');
+      }
+      return;
+    }
+
+    setLocalDns((prev) => [
+      { id: `dns-${Date.now()}`, ip: cleanIp, domain: cleanDomain },
+      ...prev,
+    ]);
+    setNewDnsIp('');
+    setNewDnsDomain('');
+    showToast(`Added ${cleanDomain} → ${cleanIp} (Demo Mode)`);
+  };
+
+  const handleDeleteLocalDns = async (record: LocalDnsRecord) => {
+    if (mode === 'live' && session) {
+      try {
+        await deleteLiveLocalDns(session, record.ip, record.domain);
+        await syncLiveSnapshot(session);
+        showToast(`Removed Local DNS record ${record.domain}`);
+      } catch (err) {
+        handleApiError(err, 'Failed to delete Local DNS record');
+      }
+      return;
+    }
+
+    setLocalDns((prev) => prev.filter((item) => item.id !== record.id));
+    showToast(`Removed ${record.domain} (Demo Mode)`);
+  };
+
+  const handleDownloadTeleporter = async () => {
+    if (mode !== 'live' || !session) {
+      showToast('Connect Live API to download a real Pi-hole v6 Teleporter backup (.zip)');
+      return;
+    }
+
+    setIsDownloadingBackup(true);
+    try {
+      const { blob, filename } = await downloadTeleporterBackup(session);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      showToast(`Downloaded ${filename}`);
+    } catch (err) {
+      handleApiError(err, 'Teleporter backup download failed');
+    } finally {
+      setIsDownloadingBackup(false);
     }
   };
 
@@ -546,6 +762,7 @@ export default function App() {
     { id: 'overview', label: 'Overview', icon: Activity },
     { id: 'queries', label: 'Query Log', icon: ListFilter },
     { id: 'lists', label: 'Blocklists & Rules', icon: Layers },
+    { id: 'dns', label: 'Local DNS & Backup', icon: Network },
     { id: 'setup', label: 'Pi 4 Setup Plan', icon: ClipboardCheck },
   ];
 
@@ -603,13 +820,15 @@ export default function App() {
         </nav>
 
         <div className="hidden lg:block px-4 pb-5 mt-auto">
-          <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-3">
+          <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-2.5">
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-400 flex items-center gap-1.5">
                 <Server className="h-3.5 w-3.5 text-cyan-400" />
                 Pi-hole Engine
               </span>
-              <span className="text-emerald-400 font-medium">v6 Docker</span>
+              <span className="text-emerald-400 font-medium font-mono">
+                {telemetry.piholeVersion || 'v6 Docker'}
+              </span>
             </div>
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-400">Domains Blocked</span>
@@ -617,6 +836,22 @@ export default function App() {
                 {stats.domainsOnBlocklist.toLocaleString()}
               </span>
             </div>
+            {telemetry.cpuTempC !== null && (
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-400">Pi 4 Temp</span>
+                <span
+                  className={`font-mono ${
+                    telemetry.cpuTempC >= 70
+                      ? 'text-rose-300'
+                      : telemetry.cpuTempC >= 58
+                        ? 'text-amber-300'
+                        : 'text-emerald-300'
+                  }`}
+                >
+                  {telemetry.cpuTempC}°C
+                </span>
+              </div>
+            )}
             {lastSyncedAt && (
               <div className="flex items-center justify-between text-xs">
                 <span className="text-slate-400">Last Synced</span>
@@ -716,6 +951,47 @@ export default function App() {
           {/* OVERVIEW TAB */}
           {activeTab === 'overview' && (
             <>
+              {/* Pi 4 Live Host Telemetry Strip */}
+              <section className="rounded-2xl border border-slate-800 bg-slate-900/50 px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 text-xs">
+                <div className="flex flex-wrap items-center gap-5">
+                  <span className="inline-flex items-center gap-1.5 text-slate-300">
+                    <Cpu className="h-3.5 w-3.5 text-cyan-400" />
+                    CPU:{' '}
+                    <strong className="font-mono text-white">
+                      {telemetry.cpuPercent !== null ? `${telemetry.cpuPercent}%` : '—'}
+                    </strong>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-slate-300">
+                    <HardDrive className="h-3.5 w-3.5 text-violet-400" />
+                    RAM:{' '}
+                    <strong className="font-mono text-white">
+                      {telemetry.memoryPercent !== null ? `${telemetry.memoryPercent}%` : '—'}
+                    </strong>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-slate-300">
+                    <Thermometer className="h-3.5 w-3.5 text-emerald-400" />
+                    Temp:{' '}
+                    <strong className="font-mono text-white">
+                      {telemetry.cpuTempC !== null ? `${telemetry.cpuTempC}°C` : '—'}
+                    </strong>
+                  </span>
+                  <span className="text-slate-400">
+                    Uptime:{' '}
+                    <strong className="font-mono text-slate-200">
+                      {formatUptime(telemetry.uptimeSeconds)}
+                    </strong>
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400">
+                  {telemetry.ftlVersion && <span>FTL {telemetry.ftlVersion}</span>}
+                  {telemetry.loadAvg.length > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                      load {telemetry.loadAvg.join(' / ')}
+                    </span>
+                  )}
+                </div>
+              </section>
+
               {/* KPI Grid */}
               <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                 <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
@@ -925,7 +1201,90 @@ export default function App() {
                 </div>
               </section>
 
-              {/* Top Blocked + Top Clients */}
+              {/* Upstream DNS & Query Types */}
+              <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+                  <div className="flex items-center justify-between mb-4">
+                    <div>
+                      <h2 className="text-sm font-semibold text-white">
+                        Upstream DNS Destinations
+                      </h2>
+                      <p className="text-xs text-slate-400">
+                        Cache, Gravity, Cloudflare/Quad9, or local Unbound share
+                      </p>
+                    </div>
+                  </div>
+                  {upstreams.length === 0 ? (
+                    <p className="text-xs text-slate-500">No upstream routing data yet.</p>
+                  ) : (
+                    <div className="space-y-3.5">
+                      {upstreams.map((up) => (
+                        <div key={up.id} className="space-y-1.5">
+                          <div className="flex items-center justify-between text-xs gap-2">
+                            <div className="truncate">
+                              <span className="font-mono text-slate-200">{up.name}</span>
+                              {up.ip !== up.name && (
+                                <span className="ml-2 font-mono text-[11px] text-slate-500">
+                                  {up.ip}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0 font-mono">
+                              {up.responseMs !== null && (
+                                <span className="text-[11px] text-slate-400">
+                                  {up.responseMs} ms
+                                </span>
+                              )}
+                              <span className="text-emerald-300">{up.percent}%</span>
+                            </div>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-emerald-500/80"
+                              style={{ width: `${Math.min(up.percent, 100)}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+                  <div className="mb-4">
+                    <h2 className="text-sm font-semibold text-white">Query Type Breakdown</h2>
+                    <p className="text-xs text-slate-400">
+                      IPv4 (A), IPv6 (AAAA), HTTPS/SVCB, and LAN reverse lookups
+                    </p>
+                  </div>
+                  {queryTypes.length === 0 ? (
+                    <p className="text-xs text-slate-500">No query type breakdown yet.</p>
+                  ) : (
+                    <div className="space-y-3.5">
+                      {queryTypes.map((qt) => (
+                        <div key={qt.type} className="space-y-1.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-mono font-semibold text-slate-200">
+                              {qt.type}
+                            </span>
+                            <span className="font-mono text-violet-300">
+                              {qt.count.toLocaleString()} ({qt.percent}%)
+                            </span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-violet-500/80"
+                              style={{ width: `${Math.min(qt.percent, 100)}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* Top Blocked + Top Clients (with Drilldown) */}
               <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
                   <h2 className="text-sm font-semibold text-white mb-4">
@@ -962,26 +1321,34 @@ export default function App() {
                 </div>
 
                 <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-                  <h2 className="text-sm font-semibold text-white mb-4">
-                    Top Network Clients
-                  </h2>
+                  <div className="flex items-center justify-between mb-4">
+                    <h2 className="text-sm font-semibold text-white">Top Network Clients</h2>
+                    <span className="text-[11px] text-slate-400">Click device to inspect queries</span>
+                  </div>
                   {topClients.length === 0 ? (
                     <p className="text-xs text-slate-500">No active clients recorded yet.</p>
                   ) : (
-                    <div className="space-y-3.5">
+                    <div className="space-y-2.5">
                       {topClients.map((item) => {
                         const maxCount = Math.max(topClients[0]?.count ?? 1, 1);
                         const pct = Math.round((item.count / maxCount) * 100);
                         return (
-                          <div key={`${item.name}-${item.sublabel ?? ''}`} className="space-y-1.5">
+                          <button
+                            key={`${item.name}-${item.sublabel ?? ''}`}
+                            onClick={() => handleDrillDownClient(item)}
+                            className="w-full text-left rounded-xl px-2.5 py-2 -mx-2.5 hover:bg-slate-800/60 transition-colors space-y-1.5 group cursor-pointer"
+                          >
                             <div className="flex items-center justify-between text-xs gap-2">
-                              <div className="truncate">
-                                <span className="text-slate-200 font-medium">{item.name}</span>
+                              <div className="truncate flex items-center gap-1.5">
+                                <span className="text-slate-200 font-medium group-hover:text-cyan-300 transition-colors">
+                                  {item.name}
+                                </span>
                                 {item.sublabel && (
-                                  <span className="ml-2 font-mono text-slate-500">
+                                  <span className="font-mono text-slate-500">
                                     {item.sublabel}
                                   </span>
                                 )}
+                                <ArrowUpRight className="h-3 w-3 text-slate-500 group-hover:text-cyan-300 shrink-0" />
                               </div>
                               <span className="font-mono text-cyan-300 shrink-0">
                                 {item.count.toLocaleString()}
@@ -993,7 +1360,7 @@ export default function App() {
                                 style={{ width: `${pct}%` }}
                               />
                             </div>
-                          </div>
+                          </button>
                         );
                       })}
                     </div>
@@ -1008,22 +1375,74 @@ export default function App() {
             <section className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-hidden">
               <div className="p-5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-sm font-semibold text-white">Recent DNS Queries</h2>
-                  <p className="text-xs text-slate-400">
-                    Inspect traffic and allowlist or block domains with one click
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <h2 className="text-sm font-semibold text-white">Recent DNS Queries</h2>
+                    <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                      showing {filteredQueries.length} / {totalQueriesAvailable.toLocaleString()}
+                    </span>
+                    {clientFilter && (
+                      <button
+                        onClick={handleClearClientFilter}
+                        className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 cursor-pointer"
+                      >
+                        Client: {clientFilter}
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Server-side domain & client search, live tail, and 1-click allow/block
                   </p>
                 </div>
+
                 <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative">
-                    <Search className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={searchTerm}
-                      onChange={(e) => setSearchTerm(e.target.value)}
-                      placeholder="Filter domain or client..."
-                      className="pl-9 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500/60"
-                    />
-                  </div>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (mode === 'live' && session) {
+                        runLiveQuerySearch(session);
+                      }
+                    }}
+                    className="flex items-center gap-1.5"
+                  >
+                    <div className="relative">
+                      <Search className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={searchTerm}
+                        onChange={(e) => setSearchTerm(e.target.value)}
+                        placeholder="Search domain or client..."
+                        className="pl-9 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500/60"
+                      />
+                    </div>
+                    {mode === 'live' && (
+                      <button
+                        type="submit"
+                        disabled={isLoadingQueries}
+                        className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+                      >
+                        Search
+                      </button>
+                    )}
+                  </form>
+
+                  <select
+                    aria-label="Query page size"
+                    value={queryLimit}
+                    onChange={(e) => {
+                      const nextLimit = Number(e.target.value);
+                      setQueryLimit(nextLimit);
+                      if (mode === 'live' && session) {
+                        runLiveQuerySearch(session, { length: nextLimit });
+                      }
+                    }}
+                    className="px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
+                  >
+                    <option value={50}>50 rows</option>
+                    <option value={100}>100 rows</option>
+                    <option value={250}>250 rows</option>
+                  </select>
+
                   <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-xs">
                     {(['all', 'blocked', 'allowed'] as const).map((filter) => (
                       <button
@@ -1039,6 +1458,20 @@ export default function App() {
                       </button>
                     ))}
                   </div>
+
+                  {mode === 'live' && (
+                    <button
+                      onClick={() => setLiveTail((prev) => !prev)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                        liveTail
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                          : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-slate-200'
+                      }`}
+                    >
+                      <Radio className={`h-3.5 w-3.5 ${liveTail ? 'animate-pulse' : ''}`} />
+                      Live Tail {liveTail ? '(3s)' : 'Off'}
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1064,7 +1497,19 @@ export default function App() {
                         <td className="py-3 px-4 font-mono text-slate-300">{q.type}</td>
                         <td className="py-3 px-4 font-mono text-slate-100">{q.domain}</td>
                         <td className="py-3 px-4 text-slate-400 whitespace-nowrap">
-                          {q.client}
+                          <button
+                            onClick={() => {
+                              const ip = q.clientIp || q.client;
+                              setClientFilter(ip);
+                              if (mode === 'live' && session) {
+                                runLiveQuerySearch(session, { client: ip });
+                              }
+                            }}
+                            className="hover:text-cyan-300 transition-colors cursor-pointer"
+                            title="Filter by this client"
+                          >
+                            {q.client}
+                          </button>
                         </td>
                         <td className="py-3 px-4 font-mono text-slate-400 whitespace-nowrap">
                           {q.replyMs > 0 ? `${q.replyMs} ms` : '—'}
@@ -1111,6 +1556,23 @@ export default function App() {
                   </tbody>
                 </table>
               </div>
+
+              {mode === 'live' && session && nextQueryCursor !== null && (
+                <div className="p-4 border-t border-slate-800 flex justify-center">
+                  <button
+                    onClick={() =>
+                      runLiveQuerySearch(session, {
+                        cursor: nextQueryCursor,
+                        append: true,
+                      })
+                    }
+                    disabled={isLoadingQueries}
+                    className="px-4 py-2 rounded-xl text-xs font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 cursor-pointer"
+                  >
+                    {isLoadingQueries ? 'Loading...' : 'Load Older Queries'}
+                  </button>
+                </div>
+              )}
             </section>
           )}
 
@@ -1337,6 +1799,157 @@ export default function App() {
                       No custom allow/block rules yet.
                     </p>
                   )}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* LOCAL DNS & BACKUP TAB */}
+          {activeTab === 'dns' && (
+            <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Local DNS Records Manager */}
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">Local DNS Records</h2>
+                  <p className="text-xs text-slate-400">
+                    Map friendly home hostnames (e.g. pihole.lan, nas.lan) to LAN IP addresses
+                  </p>
+                </div>
+
+                <form
+                  onSubmit={handleAddLocalDns}
+                  className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 space-y-2.5"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="text"
+                      required
+                      value={newDnsDomain}
+                      onChange={(e) => setNewDnsDomain(e.target.value)}
+                      placeholder="Hostname (e.g. pihole.lan)"
+                      className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500/60"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={newDnsIp}
+                      onChange={(e) => setNewDnsIp(e.target.value)}
+                      placeholder="LAN IP (e.g. 192.168.1.50)"
+                      className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Add Local DNS Record
+                  </button>
+                </form>
+
+                <div className="space-y-2">
+                  {localDns.map((record) => (
+                    <div
+                      key={record.id}
+                      className="rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 flex items-center gap-3 flex-wrap">
+                        <span className="font-mono text-xs text-white font-medium">
+                          {record.domain}
+                        </span>
+                        <span className="text-slate-500 text-xs">→</span>
+                        <span className="font-mono text-xs text-cyan-300">
+                          {record.ip}
+                        </span>
+                      </div>
+                      <button
+                        onClick={() => handleDeleteLocalDns(record)}
+                        aria-label={`Delete ${record.domain}`}
+                        className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-slate-800 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  ))}
+                  {localDns.length === 0 && (
+                    <p className="text-xs text-slate-500 py-4 text-center">
+                      No Local DNS records configured yet.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Teleporter Backup & Pi 4 System Info */}
+              <div className="space-y-6">
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h2 className="text-sm font-semibold text-white">
+                        Teleporter Configuration Backup
+                      </h2>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Export your live Pi-hole v6 settings, blocklists, Local DNS, and rules as a portable .zip archive.
+                      </p>
+                    </div>
+                    <Archive className="h-5 w-5 text-cyan-400 shrink-0" />
+                  </div>
+
+                  <button
+                    onClick={handleDownloadTeleporter}
+                    disabled={isDownloadingBackup}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-50 text-cyan-300 border border-cyan-500/30 transition-colors cursor-pointer"
+                  >
+                    <DownloadCloud className="h-4 w-4" />
+                    {isDownloadingBackup
+                      ? 'Preparing Teleporter ZIP...'
+                      : 'Download Teleporter Backup (.zip)'}
+                  </button>
+
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    On the Pi 4, you can also run <code className="text-slate-300">./scripts/backup.sh</code> for scheduled full <code className="text-slate-300">./etc-pihole</code> tarballs with automatic 7-backup retention.
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 space-y-3">
+                  <h2 className="text-sm font-semibold text-white">
+                    Raspberry Pi 4 & Pi-hole Engine Health
+                  </h2>
+                  <div className="grid grid-cols-2 gap-3 text-xs">
+                    <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3">
+                      <p className="text-slate-400">CPU Usage</p>
+                      <p className="mt-1 text-base font-mono font-semibold text-white">
+                        {telemetry.cpuPercent !== null ? `${telemetry.cpuPercent}%` : '—'}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3">
+                      <p className="text-slate-400">Memory Usage</p>
+                      <p className="mt-1 text-base font-mono font-semibold text-white">
+                        {telemetry.memoryPercent !== null ? `${telemetry.memoryPercent}%` : '—'}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3">
+                      <p className="text-slate-400">CPU Temperature</p>
+                      <p className="mt-1 text-base font-mono font-semibold text-emerald-300">
+                        {telemetry.cpuTempC !== null ? `${telemetry.cpuTempC}°C` : '—'}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3">
+                      <p className="text-slate-400">Host Uptime</p>
+                      <p className="mt-1 text-base font-mono font-semibold text-cyan-300">
+                        {formatUptime(telemetry.uptimeSeconds)}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="pt-1 flex flex-wrap gap-2 text-[11px] font-mono text-slate-400">
+                    <span className="px-2 py-1 rounded bg-slate-950 border border-slate-800">
+                      Core: {telemetry.piholeVersion || 'v6'}
+                    </span>
+                    <span className="px-2 py-1 rounded bg-slate-950 border border-slate-800">
+                      FTL: {telemetry.ftlVersion || 'v6'}
+                    </span>
+                    <span className="px-2 py-1 rounded bg-slate-950 border border-slate-800">
+                      Web: {telemetry.webVersion || 'v6'}
+                    </span>
+                  </div>
                 </div>
               </div>
             </section>

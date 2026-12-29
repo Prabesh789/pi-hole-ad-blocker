@@ -2,10 +2,14 @@ import type {
   BlocklistEntry,
   CustomRule,
   HourlyTrafficPoint,
+  LocalDnsRecord,
   QueryEntry,
+  QueryTypeStat,
   RankedItem,
   SetupStep,
   SummaryStats,
+  SystemTelemetry,
+  UpstreamStat,
 } from '../types';
 
 export const INITIAL_STATS: SummaryStats = {
@@ -17,6 +21,66 @@ export const INITIAL_STATS: SummaryStats = {
   blockingEnabled: true,
   pauseRemainingSeconds: null,
 };
+
+export const INITIAL_TELEMETRY: SystemTelemetry = {
+  uptimeSeconds: 1246800,
+  cpuPercent: 7.4,
+  memoryPercent: 21.8,
+  cpuTempC: 44.2,
+  loadAvg: [0.18, 0.14, 0.11],
+  piholeVersion: 'v6.0.6',
+  ftlVersion: 'v6.1',
+  webVersion: 'v6.1',
+};
+
+export const INITIAL_UPSTREAMS: UpstreamStat[] = [
+  {
+    id: 'up-1',
+    name: 'cache (local FTL)',
+    ip: 'cache',
+    count: 13840,
+    percent: 36.0,
+    responseMs: 0.3,
+  },
+  {
+    id: 'up-2',
+    name: 'blocklist (gravity)',
+    ip: 'blocklist',
+    count: 10912,
+    percent: 28.4,
+    responseMs: 0.4,
+  },
+  {
+    id: 'up-3',
+    name: 'one.one.one.one',
+    ip: '1.1.1.1#53',
+    count: 9120,
+    percent: 23.7,
+    responseMs: 11.4,
+  },
+  {
+    id: 'up-4',
+    name: 'unbound (recursive)',
+    ip: '172.28.0.10#53',
+    count: 4548,
+    percent: 11.9,
+    responseMs: 18.2,
+  },
+];
+
+export const INITIAL_QUERY_TYPES: QueryTypeStat[] = [
+  { type: 'A', count: 20750, percent: 54.0 },
+  { type: 'HTTPS', count: 9605, percent: 25.0 },
+  { type: 'AAAA', count: 6530, percent: 17.0 },
+  { type: 'PTR', count: 960, percent: 2.5 },
+  { type: 'SRV', count: 575, percent: 1.5 },
+];
+
+export const INITIAL_LOCAL_DNS: LocalDnsRecord[] = [
+  { id: 'dns-1', ip: '192.168.1.50', domain: 'pihole.lan' },
+  { id: 'dns-2', ip: '192.168.1.1', domain: 'router.lan' },
+  { id: 'dns-3', ip: '192.168.1.18', domain: 'nas.lan' },
+];
 
 export const HOURLY_TRAFFIC: HourlyTrafficPoint[] = [
   { hour: '00:00', allowed: 620, blocked: 210 },
@@ -39,6 +103,7 @@ export const INITIAL_QUERIES: QueryEntry[] = [
     timestamp: '09:28:14',
     domain: 'pagead2.googlesyndication.com',
     client: 'MacBook-Pro.lan (192.168.1.24)',
+    clientIp: '192.168.1.24',
     type: 'HTTPS',
     status: 'blocked',
     replyMs: 0.4,
@@ -48,6 +113,7 @@ export const INITIAL_QUERIES: QueryEntry[] = [
     timestamp: '09:28:11',
     domain: 'api.github.com',
     client: 'MacBook-Pro.lan (192.168.1.24)',
+    clientIp: '192.168.1.24',
     type: 'A',
     status: 'cached',
     replyMs: 0.3,
@@ -57,6 +123,7 @@ export const INITIAL_QUERIES: QueryEntry[] = [
     timestamp: '09:28:06',
     domain: 'metrics.icloud.com',
     client: 'iPhone-16.lan (192.168.1.31)',
+    clientIp: '192.168.1.31',
     type: 'HTTPS',
     status: 'blocked',
     replyMs: 0.5,
@@ -66,6 +133,7 @@ export const INITIAL_QUERIES: QueryEntry[] = [
     timestamp: '09:27:59',
     domain: 'events.data.microsoft.com',
     client: 'LivingRoom-TV.lan (192.168.1.42)',
+    clientIp: '192.168.1.42',
     type: 'A',
     status: 'blocked',
     replyMs: 0.4,
@@ -75,6 +143,7 @@ export const INITIAL_QUERIES: QueryEntry[] = [
     timestamp: '09:27:51',
     domain: 'cloudflare.com',
     client: 'MacBook-Pro.lan (192.168.1.24)',
+    clientIp: '192.168.1.24',
     type: 'AAAA',
     status: 'allowed',
     replyMs: 11.2,
@@ -84,6 +153,7 @@ export const INITIAL_QUERIES: QueryEntry[] = [
     timestamp: '09:27:44',
     domain: 'doubleclick.net',
     client: 'iPad-Air.lan (192.168.1.38)',
+    clientIp: '192.168.1.38',
     type: 'A',
     status: 'blocked',
     replyMs: 0.3,
@@ -93,6 +163,7 @@ export const INITIAL_QUERIES: QueryEntry[] = [
     timestamp: '09:27:32',
     domain: 'app-measurement.com',
     client: 'Pixel-Phone.lan (192.168.1.35)',
+    clientIp: '192.168.1.35',
     type: 'HTTPS',
     status: 'blocked',
     replyMs: 0.4,
@@ -102,6 +173,7 @@ export const INITIAL_QUERIES: QueryEntry[] = [
     timestamp: '09:27:19',
     domain: 'registry.npmjs.org',
     client: 'MacBook-Pro.lan (192.168.1.24)',
+    clientIp: '192.168.1.24',
     type: 'A',
     status: 'cached',
     replyMs: 0.2,
@@ -219,9 +291,17 @@ export const SETUP_STEPS: SetupStep[] = [
   {
     id: 'step-6',
     phase: 'Phase 6',
+    title: 'Apply Curated Blocklists & Baseline Backup',
+    description:
+      'Subscribe HaGeZi Multi Light + OISD Small, update Gravity, and archive your baseline config.',
+    command: './scripts/apply-blocklists.sh && ./scripts/backup.sh',
+  },
+  {
+    id: 'step-7',
+    phase: 'Phase 7',
     title: 'Optional: Enable Local Recursive DNS (Unbound)',
     description:
-      'Run your own recursive DNS container so no third-party DNS provider sees your queries.',
+      'Run your own ARM64 recursive DNS container at 172.28.0.10#53 so no third-party DNS provider sees your queries.',
     command: 'docker compose --profile unbound up -d',
   },
 ];

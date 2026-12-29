@@ -146,7 +146,7 @@ See [`docs/ROUTER_SETUP.md`](./docs/ROUTER_SETUP.md) for detailed instructions a
   2. Set `PIHOLE_UPSTREAMS=172.28.0.10#53` in `.env`.
   3. Restart Pi-hole: `docker compose up -d pihole`.
 - [ ] **Tailscale VPN:** Install Tailscale on the Pi 4 and set it as your Tailnet Global Nameserver for ad blocking on mobile data / travel Wi-Fi.
-- [x] **Full Live API in Dashboard:** Companion Dashboard is fully wired to Pi-hole v6 REST API (`/api/auth`, `/api/stats/summary`, `/api/history`, `/api/stats/top_domains`, `/api/stats/top_clients`, `/api/queries`, `/api/domains`, `/api/lists`, `/api/action/gravity`) with session persistence, 15s auto-sync, and 401 expiry recovery.
+- [x] **Full Live API & Phase 8 Observability in Dashboard:** Companion Dashboard is wired to Pi-hole v6 REST API with CSRF + SID session persistence, 15s auto-sync, 3s Query Log Live Tail, server-side query search/pagination, per-client drilldown, Pi 4 CPU/RAM/Temp telemetry, Upstream DNS & Query Type breakdowns, Local DNS records manager, and 1-click Teleporter `.zip` backup download.
 
 ---
 
